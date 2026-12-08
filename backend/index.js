@@ -99,13 +99,8 @@ app.post('/sugerencias', suggestionLimiter, async (req, res) => {
     });
   }
 
-  // Validación de lenguaje inapropiado
-  const [hasProfanityTitulo, hasProfanityDesc] = await Promise.all([
-    hasProfanity(titulo),
-    hasProfanity(descripcion)
-  ]);
-
-  if (hasProfanityTitulo || hasProfanityDesc) {
+  // Validación de lenguaje inapropiado (una sola evaluación combinada para optimizar consumo de API)
+  if (await hasProfanity(`${titulo}\n${descripcion}`)) {
     return res.status(400).json({
       error: "Contenido inapropiado detectado. Por favor, mantenga un lenguaje respetuoso."
     });
