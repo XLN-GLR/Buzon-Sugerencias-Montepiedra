@@ -1,31 +1,115 @@
 import express from 'express';
 import cors from 'cors';
+import helmet from 'helmet';
 import bcrypt from 'bcrypt';
 import { createClient } from '@supabase/supabase-js';
 import { hasProfanity } from './profanityFilter.js';
 import { Config } from './config.js';
-import { suggestionLimiter, commentLimiter } from './rateLimiter.js';
+import {
+  normalizeRole,
+  signAuthToken,
+  verifyToken,
+  optionalAuth,
+  requireRole
+} from './authMiddleware.js';
+import {
+  suggestionLimiter,
+  commentLimiter,
+  authLimiter
+} from './rateLimiter.js';
 
 const app = express();
 
-// Habilitar CORS para permitir peticiones desde el frontend
-app.use(cors());
+// Confiar en el primer proxy (Nginx / Render / Railway) para obtener IP real en rate limiter
+app.set('trust proxy', 1);
 
-// Middleware para procesar cuerpos de solicitud en formato JSON
-app.use(express.json());
+// Encabezados de seguridad HTTP
+app.use(helmet());
+
+// Configuración de orígenes CORS permitidos
+const configuredOrigins = Config.CORS_ORIGIN
+  .split(',')
+  .map((o) => o.trim())
+  .filter(Boolean);
+
+const devOrigins = Config.NODE_ENV !== 'production'
+  ? ['http://localhost:5173', 'http://127.0.0.1:5173']
+  : [];
+
+const allowedOrigins = [...new Set([...configuredOrigins, ...devOrigins])];
+
+app.use(cors({
+  origin: (origin, callback) => {
+    if (!origin || allowedOrigins.includes(origin)) {
+      return callback(null, true);
+    }
+    return callback(null, false);
+  }
+}));
+
+// Middleware para procesar cuerpos JSON con límite de tamaño seguro
+app.use(express.json({ limit: '1mb' }));
 
 // Inicializar cliente de Supabase
 const supabase = createClient(Config.SUPABASE_URL, Config.SUPABASE_KEY);
 
-// Helper para normalizar roles de usuario recibidos en encabezados
-const normalizeRole = (role) => {
-  if (!role) return 'alumno';
-  const r = String(role).trim().toLowerCase();
-  if (r === 'admin' || r === 'administrador') return 'admin';
-  if (r === 'secretaria' || r === 'secretaría') return 'secretaria';
-  if (r === 'mantenimiento') return 'mantenimiento';
-  if (r === 'profesor' || r === 'docente') return 'profesor';
-  return 'alumno';
+// =======================================================
+// CONSTANTES Y HELPERS DE VALIDACIÓN REUTILIZABLES
+// =======================================================
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const VALID_ROLES = ['alumno', 'profesor', 'secretaria', 'admin'];
+const VALID_ESTADOS = ['pendiente', 'En Proceso', 'Aprobada', 'Rechazada'];
+
+/**
+ * Valida que una cadena tenga formato UUID estándar.
+ * @param {unknown} val
+ * @returns {boolean}
+ */
+const isValidUUID = (val) => typeof val === 'string' && UUID_REGEX.test(val.trim());
+
+/**
+ * Valida que una URL utilice exclusivamente los esquemas http:// o https://.
+ * @param {unknown} url
+ * @returns {boolean}
+ */
+const isValidHttpUrl = (url) => {
+  if (typeof url !== 'string' || !url.trim()) return false;
+  try {
+    const parsed = new URL(url.trim());
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Emite una respuesta HTTP 500 sin exponer detalles internos en producción.
+ * @param {import('express').Response} res
+ * @param {string} message
+ * @param {unknown} error
+ */
+const safeServerError = (res, message, error) => {
+  console.error(message, error);
+  const payload = { error: message };
+  if (Config.NODE_ENV !== 'production' && error?.message) {
+    payload.details = error.message;
+  }
+  return res.status(500).json(payload);
+};
+
+/**
+ * Extrae parámetros opcionales de paginación (?page=&limit=).
+ * @param {Record<string, unknown>} query
+ * @returns {{ from: number, to: number } | null}
+ */
+const parsePagination = (query) => {
+  if (query.page === undefined && query.limit === undefined) return null;
+  const page = Math.max(1, parseInt(String(query.page ?? '1'), 10) || 1);
+  const limit = Math.min(100, Math.max(1, parseInt(String(query.limit ?? '20'), 10) || 20));
+  const from = (page - 1) * limit;
+  const to = from + limit - 1;
+  return { from, to };
 };
 
 // Ruta de comprobación de estado
@@ -36,11 +120,32 @@ app.get('/', (req, res) => {
   });
 });
 
-// =======================================================
-// MOTOR DE FILTRADO DE LENGUAJE INAPROPIADO
-// Implementado en ./profanityFilter.js (Reglas 1-5: Case transition, leetspeak,
-// colapso de repeticiones, spaced/dotted spelling y coincidencia exacta O(1))
-// =======================================================
+// Ruta de verificación de salud real contra Supabase
+app.get('/health', async (req, res) => {
+  try {
+    const { error } = await supabase
+      .from('sugerencias')
+      .select('id')
+      .limit(1);
+
+    if (error) {
+      return res.status(503).json({
+        status: 'error',
+        database: 'disconnected'
+      });
+    }
+
+    return res.status(200).json({
+      status: 'ok',
+      database: 'connected'
+    });
+  } catch {
+    return res.status(503).json({
+      status: 'error',
+      database: 'disconnected'
+    });
+  }
+});
 
 // Función para validar cédula ecuatoriana según el algoritmo de Módulo 10
 const validateEcuadorianCedula = (cedula) => {
@@ -89,39 +194,69 @@ const validateEcuadorianCedula = (cedula) => {
 // =======================================================
 
 // 1. Ruta para crear una nueva sugerencia
-app.post('/sugerencias', suggestionLimiter, async (req, res) => {
-  const { titulo, descripcion, categoria, usuario_id, es_anonimo, respuesta_moderador, foto_url } = req.body;
+app.post('/sugerencias', verifyToken, suggestionLimiter, async (req, res) => {
+  const { titulo, descripcion, categoria, es_anonimo, foto_url } = req.body;
 
-  // Validación de campos requeridos
-  if (!titulo || !descripcion || !categoria || !usuario_id) {
+  if (!titulo || typeof titulo !== 'string' || !titulo.trim() ||
+      !descripcion || typeof descripcion !== 'string' || !descripcion.trim() ||
+      !categoria || typeof categoria !== 'string' || !categoria.trim()) {
     return res.status(400).json({
-      error: "Faltan campos obligatorios. Debes proporcionar: titulo, descripcion, categoria y usuario_id."
+      error: "Faltan campos obligatorios. Debes proporcionar: titulo, descripcion y categoria."
     });
   }
 
+  const cleanTitulo = titulo.trim();
+  const cleanDescripcion = descripcion.trim();
+  const cleanCategoria = categoria.trim();
+
+  if (cleanTitulo.length > 150) {
+    return res.status(400).json({
+      error: "El título no puede exceder los 150 caracteres."
+    });
+  }
+  if (cleanDescripcion.length > 2000) {
+    return res.status(400).json({
+      error: "La descripción no puede exceder los 2000 caracteres."
+    });
+  }
+  if (cleanCategoria.length > 50) {
+    return res.status(400).json({
+      error: "La categoría no puede exceder los 50 caracteres."
+    });
+  }
+
+  let cleanFotoUrl = null;
+  if (foto_url !== undefined && foto_url !== null && String(foto_url).trim() !== '') {
+    if (!isValidHttpUrl(foto_url)) {
+      return res.status(400).json({
+        error: "El campo 'foto_url' debe ser una URL válida con esquema http:// o https://."
+      });
+    }
+    cleanFotoUrl = String(foto_url).trim();
+  }
+
   // Validación de lenguaje inapropiado (una sola evaluación combinada para optimizar consumo de API)
-  if (await hasProfanity(`${titulo}\n${descripcion}`)) {
+  if (await hasProfanity(`${cleanTitulo}\n${cleanDescripcion}`)) {
     return res.status(400).json({
       error: "Contenido inapropiado detectado. Por favor, mantenga un lenguaje respetuoso."
     });
   }
 
   try {
-    // Inserción en la tabla sugerencias de Supabase con likes y dislikes en 0
     const { data, error } = await supabase
       .from('sugerencias')
       .insert([
         {
-          titulo: String(titulo).trim(),
-          descripcion: String(descripcion).trim(),
-          categoria: String(categoria).trim(),
-          usuario_id: String(usuario_id).trim(),
+          titulo: cleanTitulo,
+          descripcion: cleanDescripcion,
+          categoria: cleanCategoria,
+          usuario_id: req.user.id,
           estado: 'pendiente',
           es_anonimo: Boolean(es_anonimo),
           likes: 0,
           dislikes: 0,
-          respuesta_moderador: respuesta_moderador ? String(respuesta_moderador).trim() : null,
-          foto_url: foto_url ? String(foto_url).trim() : null
+          respuesta_moderador: null,
+          foto_url: cleanFotoUrl
         }
       ])
       .select();
@@ -140,67 +275,93 @@ app.post('/sugerencias', suggestionLimiter, async (req, res) => {
       }
     });
   } catch (error) {
-    console.error("Error al insertar sugerencia en Supabase:", error);
-    return res.status(500).json({
-      error: "Error interno del servidor al crear la sugerencia",
-      details: error.message
-    });
+    return safeServerError(res, "Error interno del servidor al crear la sugerencia", error);
   }
 });
 
 // 2. Ruta para obtener todas las sugerencias con estado del voto del usuario activo
-app.get('/sugerencias', async (req, res) => {
-  const rawRole = req.headers['x-user-role'];
-  const userRole = normalizeRole(rawRole);
-  const rawUserId = req.headers['x-user-id'] || req.query.usuario_id;
-  const currentUserId = rawUserId && rawUserId !== 'undefined' && rawUserId !== 'null' ? String(rawUserId).trim() : null;
+app.get('/sugerencias', optionalAuth, async (req, res) => {
+  const userRole = req.user ? req.user.rol : null;
+  const currentUserId = req.user ? req.user.id : null;
+  const pagination = parsePagination(req.query);
 
   try {
-    const { data, error } = await supabase
+    let query = supabase
       .from('sugerencias')
       .select('*, usuarios (id, nombre, correo, foto_url)')
       .order('created_at', { ascending: false });
+
+    if (pagination) {
+      query = query.range(pagination.from, pagination.to);
+    }
+
+    const { data, error } = await query;
 
     if (error) {
       throw error;
     }
 
-    // Obtener mapa de votos del usuario actual si se proporcionó un ID de usuario válido
-    let userVotesMap = {};
-    if (currentUserId) {
+    const sugerenciaIds = (data || []).map((s) => s.id);
+
+    // Contar comentarios por sugerencia en una sola consulta (sin N+1)
+    const commentsCountMap = {};
+    if (sugerenciaIds.length > 0) {
+      const { data: comentariosRows, error: comentariosError } = await supabase
+        .from('comentarios_sugerencias')
+        .select('sugerencia_id')
+        .in('sugerencia_id', sugerenciaIds);
+
+      if (!comentariosError && comentariosRows) {
+        comentariosRows.forEach((c) => {
+          commentsCountMap[c.sugerencia_id] = (commentsCountMap[c.sugerencia_id] || 0) + 1;
+        });
+      }
+    }
+
+    // Obtener mapa de votos del usuario autenticado
+    const userVotesMap = {};
+    if (currentUserId && sugerenciaIds.length > 0) {
       const { data: votosUsuario, error: votosError } = await supabase
         .from('votos_sugerencias')
         .select('sugerencia_id, tipo_voto')
-        .eq('usuario_id', currentUserId);
+        .eq('usuario_id', currentUserId)
+        .in('sugerencia_id', sugerenciaIds);
 
       if (!votosError && votosUsuario) {
-        votosUsuario.forEach(v => {
+        votosUsuario.forEach((v) => {
           userVotesMap[v.sugerencia_id] = v.tipo_voto;
         });
       }
     }
 
-    // Aplicar regla de privacidad para sugerencias anónimas y estructurar el retorno exacto
-    const processedData = data.map(sugerencia => {
+    const canRevealAnonymous = userRole === 'profesor' || userRole === 'admin';
+
+    const processedData = (data || []).map((sugerencia) => {
       let usuarioInfo = sugerencia.usuarios;
       if (Array.isArray(usuarioInfo)) {
         usuarioInfo = usuarioInfo[0] || null;
       }
 
-      // Preparar objeto de autor real
-      let usuarioFinal = {
-        id: usuarioInfo ? usuarioInfo.id : null,
-        nombre: usuarioInfo ? usuarioInfo.nombre : "Anónimo",
-        correo: usuarioInfo ? usuarioInfo.correo : "anonimo@montepiedra.edu.ec",
-        foto_url: usuarioInfo ? usuarioInfo.foto_url : null
-      };
-
-      // Si es anónimo y el consultor NO es admin, se oculta la identidad
-      if (sugerencia.es_anonimo && userRole !== 'admin') {
+      let usuarioFinal;
+      if (sugerencia.es_anonimo && !canRevealAnonymous) {
         usuarioFinal = {
           id: null,
           nombre: "Anónimo",
           correo: "anonimo@montepiedra.edu.ec",
+          foto_url: null
+        };
+      } else if (usuarioInfo) {
+        usuarioFinal = {
+          id: usuarioInfo.id,
+          nombre: usuarioInfo.nombre,
+          correo: usuarioInfo.correo,
+          foto_url: usuarioInfo.foto_url
+        };
+      } else {
+        usuarioFinal = {
+          id: null,
+          nombre: "Usuario eliminado",
+          correo: null,
           foto_url: null
         };
       }
@@ -218,10 +379,11 @@ app.get('/sugerencias', async (req, res) => {
         votos: likesCount,
         likes: likesCount,
         dislikes: dislikesCount,
+        comentarios_count: commentsCountMap[sugerencia.id] || 0,
         estado: sugerencia.estado || 'pendiente',
         respuesta_moderador: sugerencia.respuesta_moderador || null,
         foto_url: sugerencia.foto_url || null,
-        usuario_id: sugerencia.usuario_id,
+        usuario_id: sugerencia.es_anonimo && !canRevealAnonymous ? null : sugerencia.usuario_id,
         user_vote: userVotesMap[sugerencia.id] || null,
         usuarios: usuarioFinal
       };
@@ -232,23 +394,19 @@ app.get('/sugerencias', async (req, res) => {
       data: processedData
     });
   } catch (error) {
-    console.error("Error al obtener sugerencias de Supabase:", error);
-    return res.status(500).json({
-      error: "Error interno del servidor al obtener las sugerencias",
-      details: error.message
-    });
+    return safeServerError(res, "Error interno del servidor al obtener las sugerencias", error);
   }
 });
 
-// 3. Ruta para registrar / alternar un voto (Likes / Dislikes con Toggle y desmarcado)
-app.post('/sugerencias/:id/votar', async (req, res) => {
+// 3. Ruta para registrar / alternar un voto (Likes / Dislikes con conteo real)
+app.post('/sugerencias/:id/votar', verifyToken, async (req, res) => {
   const { id } = req.params;
-  const { usuario_id, tipo_voto } = req.body;
+  const { tipo_voto } = req.body;
+  const userIdClean = req.user.id;
 
-  // Validación de campos obligatorios
-  if (!usuario_id || typeof usuario_id !== 'string' || !usuario_id.trim()) {
+  if (!isValidUUID(id)) {
     return res.status(400).json({
-      error: "El campo 'usuario_id' es obligatorio."
+      error: "El parámetro 'id' debe ser un UUID válido."
     });
   }
 
@@ -258,22 +416,15 @@ app.post('/sugerencias/:id/votar', async (req, res) => {
     });
   }
 
-  const userIdClean = usuario_id.trim();
-
   try {
-    // 1. Verificar existencia de la sugerencia en Supabase
     const { data: sugerencia, error: fetchSugerenciaError } = await supabase
       .from('sugerencias')
-      .select('id, likes, dislikes')
+      .select('id')
       .eq('id', id)
       .maybeSingle();
 
     if (fetchSugerenciaError) {
-      console.error("Error al consultar sugerencia en Supabase:", fetchSugerenciaError);
-      return res.status(500).json({
-        error: "Error interno del servidor al consultar la sugerencia",
-        details: fetchSugerenciaError.message
-      });
+      return safeServerError(res, "Error interno del servidor al consultar la sugerencia", fetchSugerenciaError);
     }
 
     if (!sugerencia) {
@@ -282,7 +433,6 @@ app.post('/sugerencias/:id/votar', async (req, res) => {
       });
     }
 
-    // 2. Consultar si el usuario ya emitió un voto previo en esta sugerencia
     const { data: votoExistente, error: fetchVotoError } = await supabase
       .from('votos_sugerencias')
       .select('id, tipo_voto')
@@ -291,79 +441,72 @@ app.post('/sugerencias/:id/votar', async (req, res) => {
       .maybeSingle();
 
     if (fetchVotoError) {
-      console.error("Error al verificar voto previo en Supabase:", fetchVotoError);
-      return res.status(500).json({
-        error: "Error interno del servidor al verificar el voto",
-        details: fetchVotoError.message
-      });
+      return safeServerError(res, "Error interno del servidor al verificar el voto", fetchVotoError);
     }
 
-    let currentLikes = sugerencia.likes || 0;
-    let currentDislikes = sugerencia.dislikes || 0;
     let nuevoTipoVoto = tipo_voto;
 
-    // CASO A: TOGGLE OFF (Quitar voto si hace clic en la misma opción)
     if (votoExistente && votoExistente.tipo_voto === tipo_voto) {
-      await supabase
+      const { error: deleteError } = await supabase
         .from('votos_sugerencias')
         .delete()
         .eq('id', votoExistente.id);
 
-      if (tipo_voto === 'like') {
-        currentLikes = Math.max(0, currentLikes - 1);
-      } else {
-        currentDislikes = Math.max(0, currentDislikes - 1);
+      if (deleteError) {
+        return safeServerError(res, "Error interno del servidor al eliminar el voto", deleteError);
       }
       nuevoTipoVoto = null;
-    } 
-    // CASO B: SWITCH VOTE (Cambiar de Like a Dislike o viceversa)
-    else if (votoExistente && votoExistente.tipo_voto !== tipo_voto) {
-      await supabase
+    } else if (votoExistente && votoExistente.tipo_voto !== tipo_voto) {
+      const { error: updateVoteError } = await supabase
         .from('votos_sugerencias')
         .update({ tipo_voto })
         .eq('id', votoExistente.id);
 
-      if (tipo_voto === 'like') {
-        currentLikes = currentLikes + 1;
-        currentDislikes = Math.max(0, currentDislikes - 1);
-      } else {
-        currentDislikes = currentDislikes + 1;
-        currentLikes = Math.max(0, currentLikes - 1);
+      if (updateVoteError) {
+        return safeServerError(res, "Error interno del servidor al actualizar el voto", updateVoteError);
       }
-    } 
-    // CASO C: NUEVO VOTO
-    else {
-      await supabase
+    } else {
+      const { error: insertVoteError } = await supabase
         .from('votos_sugerencias')
         .insert([
           {
             sugerencia_id: id,
             usuario_id: userIdClean,
-            tipo_voto: tipo_voto
+            tipo_voto
           }
         ]);
 
-      if (tipo_voto === 'like') {
-        currentLikes = currentLikes + 1;
-      } else {
-        currentDislikes = currentDislikes + 1;
+      if (insertVoteError) {
+        return safeServerError(res, "Error interno del servidor al registrar el voto", insertVoteError);
       }
     }
 
-    // 3. Actualizar contadores 'likes' y 'dislikes' en la tabla sugerencias
+    // Recalcular likes y dislikes contando los registros reales en votos_sugerencias
+    const { data: todosVotos, error: countError } = await supabase
+      .from('votos_sugerencias')
+      .select('tipo_voto')
+      .eq('sugerencia_id', id);
+
+    if (countError) {
+      return safeServerError(res, "Error interno del servidor al recalcular los votos", countError);
+    }
+
+    let realLikes = 0;
+    let realDislikes = 0;
+    (todosVotos || []).forEach((v) => {
+      if (v.tipo_voto === 'like') realLikes += 1;
+      else if (v.tipo_voto === 'dislike') realDislikes += 1;
+    });
+
     const { data: updatedData, error: updateError } = await supabase
       .from('sugerencias')
-      .update({ likes: currentLikes, dislikes: currentDislikes })
+      .update({ likes: realLikes, dislikes: realDislikes })
       .eq('id', id)
       .select('id, likes, dislikes')
       .single();
 
     if (updateError) {
-      console.error("Error al actualizar contadores en sugerencias:", updateError);
-      return res.status(500).json({
-        error: "Error interno del servidor al actualizar los contadores de la sugerencia",
-        details: updateError.message
-      });
+      return safeServerError(res, "Error interno del servidor al actualizar los contadores de la sugerencia", updateError);
     }
 
     return res.status(200).json({
@@ -375,26 +518,38 @@ app.post('/sugerencias/:id/votar', async (req, res) => {
       currentVote: nuevoTipoVoto
     });
   } catch (error) {
-    console.error("Error inesperado en /sugerencias/:id/votar:", error);
-    return res.status(500).json({
-      error: "Error interno del servidor al registrar el voto",
-      details: error.message
-    });
+    return safeServerError(res, "Error interno del servidor al registrar el voto", error);
   }
 });
 
 // 4. Ruta para moderar una sugerencia (cambiar estado y agregar respuesta)
-app.patch('/sugerencias/:id/moderacion', async (req, res) => {
+app.patch('/sugerencias/:id/moderacion', verifyToken, requireRole('profesor', 'admin'), async (req, res) => {
   const { id } = req.params;
-  const rawRole = req.headers['x-user-role'];
-  const userRole = normalizeRole(rawRole);
   const { estado, respuesta_moderador } = req.body;
 
-  // Lógica de control de acceso (Profesor, Admin o Mantenimiento)
-  if (userRole !== 'profesor' && userRole !== 'admin' && userRole !== 'mantenimiento') {
-    return res.status(403).json({
-      error: "Acceso denegado. No tienes permisos de moderación."
+  if (!isValidUUID(id)) {
+    return res.status(400).json({
+      error: "El parámetro 'id' debe ser un UUID válido."
     });
+  }
+
+  if (estado !== undefined && !VALID_ESTADOS.includes(estado)) {
+    return res.status(400).json({
+      error: `Estado inválido. Valores permitidos: ${VALID_ESTADOS.join(', ')}.`
+    });
+  }
+
+  if (respuesta_moderador !== undefined && respuesta_moderador !== null) {
+    if (typeof respuesta_moderador !== 'string') {
+      return res.status(400).json({
+        error: "El campo 'respuesta_moderador' debe ser una cadena de texto."
+      });
+    }
+    if (respuesta_moderador.trim().length > 1000) {
+      return res.status(400).json({
+        error: "La respuesta del moderador no puede exceder los 1000 caracteres."
+      });
+    }
   }
 
   try {
@@ -404,7 +559,11 @@ app.patch('/sugerencias/:id/moderacion', async (req, res) => {
       .eq('id', id)
       .maybeSingle();
 
-    if (fetchError || !sugerencia) {
+    if (fetchError) {
+      return safeServerError(res, "Error interno del servidor al consultar la sugerencia", fetchError);
+    }
+
+    if (!sugerencia) {
       return res.status(404).json({
         error: "La sugerencia especificada no existe."
       });
@@ -412,7 +571,9 @@ app.patch('/sugerencias/:id/moderacion', async (req, res) => {
 
     const updatePayload = {};
     if (estado !== undefined) updatePayload.estado = estado;
-    if (respuesta_moderador !== undefined) updatePayload.respuesta_moderador = respuesta_moderador;
+    if (respuesta_moderador !== undefined) {
+      updatePayload.respuesta_moderador = respuesta_moderador === null ? null : respuesta_moderador.trim();
+    }
 
     const { data: updatedData, error: updateError } = await supabase
       .from('sugerencias')
@@ -432,22 +593,17 @@ app.patch('/sugerencias/:id/moderacion', async (req, res) => {
       respuesta_moderador: updatedData.respuesta_moderador
     });
   } catch (error) {
-    console.error("Error al moderar sugerencia en Supabase:", error);
-    return res.status(500).json({
-      error: "Error interno del servidor al moderar la sugerencia",
-      details: error.message
-    });
+    return safeServerError(res, "Error interno del servidor al moderar la sugerencia", error);
   }
 });
 
-// 5. Ruta para eliminar una sugerencia por su ID (Admin o Mantenimiento para sus asignaciones)
-app.delete('/sugerencias/:id', async (req, res) => {
+// 5. Ruta para eliminar una sugerencia por su ID (Solo Admin)
+app.delete('/sugerencias/:id', verifyToken, requireRole('admin'), async (req, res) => {
   const { id } = req.params;
-  const userRole = normalizeRole(req.headers['x-user-role']);
 
-  if (userRole !== 'admin' && userRole !== 'mantenimiento') {
-    return res.status(403).json({
-      error: "Acceso denegado. Se requieren privilegios de administrador o mantenimiento."
+  if (!isValidUUID(id)) {
+    return res.status(400).json({
+      error: "El parámetro 'id' debe ser un UUID válido."
     });
   }
 
@@ -473,11 +629,7 @@ app.delete('/sugerencias/:id', async (req, res) => {
       data: data[0]
     });
   } catch (error) {
-    console.error("Error al eliminar sugerencia en Supabase:", error);
-    return res.status(500).json({
-      error: "Error interno del servidor al eliminar la sugerencia",
-      details: error.message
-    });
+    return safeServerError(res, "Error interno del servidor al eliminar la sugerencia", error);
   }
 });
 
@@ -485,24 +637,32 @@ app.delete('/sugerencias/:id', async (req, res) => {
 app.get('/sugerencias/:id/comentarios', async (req, res) => {
   const { id } = req.params;
 
+  if (!isValidUUID(id)) {
+    return res.status(400).json({
+      error: "El parámetro 'id' debe ser un UUID válido."
+    });
+  }
+
+  const pagination = parsePagination(req.query);
+
   try {
-    const { data, error } = await supabase
+    let query = supabase
       .from('comentarios_sugerencias')
       .select('id, sugerencia_id, usuario_id, texto, created_at, usuarios (id, nombre, foto_url, rol)')
       .eq('sugerencia_id', id)
       .order('created_at', { ascending: true });
 
-    if (error) {
-      console.warn(`Advertencia al obtener comentarios para la sugerencia ${id}:`, error.message);
-      // Retornar array vacío para resiliencia del frontend
-      return res.status(200).json({
-        message: "No se pudieron obtener comentarios de la base de datos.",
-        comentarios: [],
-        data: []
-      });
+    if (pagination) {
+      query = query.range(pagination.from, pagination.to);
     }
 
-    const processedData = (data || []).map(comentario => {
+    const { data, error } = await query;
+
+    if (error) {
+      return safeServerError(res, "Error interno del servidor al obtener los comentarios", error);
+    }
+
+    const processedData = (data || []).map((comentario) => {
       let usuarioInfo = comentario.usuarios;
       if (Array.isArray(usuarioInfo)) {
         usuarioInfo = usuarioInfo[0] || null;
@@ -524,35 +684,38 @@ app.get('/sugerencias/:id/comentarios', async (req, res) => {
 
     return res.status(200).json({
       message: "Comentarios recuperados exitosamente",
+      sugerencia_id: id,
       comentarios: processedData,
       data: processedData
     });
   } catch (error) {
-    console.error("Error inesperado en GET /sugerencias/:id/comentarios:", error);
-    // Bloque try/catch resiliente que retorna array vacío
-    return res.status(200).json({
-      message: "Error al recuperar los comentarios",
-      comentarios: [],
-      data: []
-    });
+    return safeServerError(res, "Error interno del servidor al obtener los comentarios", error);
   }
 });
 
 // 7. Ruta para agregar un nuevo comentario a una sugerencia
-app.post('/sugerencias/:id/comentarios', commentLimiter, async (req, res) => {
+app.post('/sugerencias/:id/comentarios', verifyToken, commentLimiter, async (req, res) => {
   const { id } = req.params;
-  const { usuario_id, texto } = req.body;
+  const { texto } = req.body;
 
-  // Validación de campos obligatorios
-  if (!usuario_id || typeof usuario_id !== 'string' || !usuario_id.trim() ||
-      !texto || typeof texto !== 'string' || !texto.trim()) {
+  if (!isValidUUID(id)) {
     return res.status(400).json({
-      error: "Faltan campos obligatorios. Debes proporcionar usuario_id y texto."
+      error: "El parámetro 'id' debe ser un UUID válido."
     });
   }
 
-  const cleanTexto = String(texto).trim();
-  const cleanUsuarioId = String(usuario_id).trim();
+  if (!texto || typeof texto !== 'string' || !texto.trim()) {
+    return res.status(400).json({
+      error: "Faltan campos obligatorios. Debes proporcionar 'texto'."
+    });
+  }
+
+  const cleanTexto = texto.trim();
+  if (cleanTexto.length > 1000) {
+    return res.status(400).json({
+      error: "El comentario no puede exceder los 1000 caracteres."
+    });
+  }
 
   // Validación de lenguaje inapropiado
   if (await hasProfanity(cleanTexto)) {
@@ -562,26 +725,28 @@ app.post('/sugerencias/:id/comentarios', commentLimiter, async (req, res) => {
   }
 
   try {
-    // 1. Verificar si la sugerencia existe
     const { data: sugerencia, error: sugError } = await supabase
       .from('sugerencias')
       .select('id')
       .eq('id', id)
       .maybeSingle();
 
-    if (sugError || !sugerencia) {
+    if (sugError) {
+      return safeServerError(res, "Error interno del servidor al verificar la sugerencia", sugError);
+    }
+
+    if (!sugerencia) {
       return res.status(404).json({
         error: "La sugerencia especificada no existe."
       });
     }
 
-    // 2. Insertar el comentario en Supabase haciendo join con la tabla usuarios
     const { data, error } = await supabase
       .from('comentarios_sugerencias')
       .insert([
         {
           sugerencia_id: id,
-          usuario_id: cleanUsuarioId,
+          usuario_id: req.user.id,
           texto: cleanTexto
         }
       ])
@@ -589,11 +754,7 @@ app.post('/sugerencias/:id/comentarios', commentLimiter, async (req, res) => {
       .single();
 
     if (error) {
-      console.error("Error al insertar comentario en Supabase:", error);
-      return res.status(500).json({
-        error: "Error interno del servidor al crear el comentario",
-        details: error.message
-      });
+      return safeServerError(res, "Error interno del servidor al crear el comentario", error);
     }
 
     let usuarioInfo = data.usuarios;
@@ -621,11 +782,66 @@ app.post('/sugerencias/:id/comentarios', commentLimiter, async (req, res) => {
       data: createdComment
     });
   } catch (error) {
-    console.error("Error inesperado en POST /sugerencias/:id/comentarios:", error);
-    return res.status(500).json({
-      error: "Error interno del servidor al crear el comentario",
-      details: error.message
+    return safeServerError(res, "Error interno del servidor al crear el comentario", error);
+  }
+});
+
+// 8. Ruta para eliminar un comentario de forma definitiva
+app.delete('/sugerencias/:id/comentarios/:comentarioId', verifyToken, async (req, res) => {
+  const { id, comentarioId } = req.params;
+
+  if (!isValidUUID(id) || !isValidUUID(comentarioId)) {
+    return res.status(400).json({
+      error: "Los parámetros 'id' y 'comentarioId' deben ser UUIDs válidos."
     });
+  }
+
+  try {
+    const { data: comentario, error: fetchError } = await supabase
+      .from('comentarios_sugerencias')
+      .select('id, usuario_id, sugerencia_id')
+      .eq('id', comentarioId)
+      .eq('sugerencia_id', id)
+      .maybeSingle();
+
+    if (fetchError) {
+      return safeServerError(res, "Error interno del servidor al consultar el comentario", fetchError);
+    }
+
+    if (!comentario) {
+      return res.status(404).json({
+        error: "El comentario especificado no existe o ya fue eliminado."
+      });
+    }
+
+    const isAllowed =
+      req.user.rol === 'profesor' ||
+      req.user.rol === 'admin' ||
+      comentario.usuario_id === req.user.id;
+
+    if (!isAllowed) {
+      return res.status(403).json({
+        error: "Acceso denegado. No tienes permisos para eliminar este comentario."
+      });
+    }
+
+    const { error: deleteError } = await supabase
+      .from('comentarios_sugerencias')
+      .delete()
+      .eq('id', comentarioId)
+      .eq('sugerencia_id', id);
+
+    if (deleteError) {
+      return safeServerError(res, "Error interno del servidor al eliminar el comentario", deleteError);
+    }
+
+    return res.status(200).json({
+      message: "Comentario eliminado exitosamente",
+      sugerencia_id: id,
+      comentarioId
+    });
+  } catch (error) {
+    return safeServerError(res, "Error interno del servidor al eliminar el comentario", error);
   }
 });
 
@@ -634,15 +850,7 @@ app.post('/sugerencias/:id/comentarios', commentLimiter, async (req, res) => {
 // =======================================================
 
 // 1. Ruta para registro masivo de usuarios (Nómina institucional)
-app.post('/usuarios/registro-masivo', async (req, res) => {
-  const userRole = normalizeRole(req.headers['x-user-role']);
-
-  if (userRole !== 'secretaria' && userRole !== 'admin') {
-    return res.status(403).json({
-      error: "Acceso denegado. Se requieren permisos de secretaría o administrador."
-    });
-  }
-
+app.post('/usuarios/registro-masivo', verifyToken, requireRole('secretaria', 'admin'), async (req, res) => {
   const { nomina } = req.body;
 
   if (!nomina || !Array.isArray(nomina) || nomina.length === 0) {
@@ -665,6 +873,23 @@ app.post('/usuarios/registro-masivo', async (req, res) => {
         error: `Cédula inválida para el usuario en la posición ${i + 1} (${item.nombre || 'N/A'}): ${cedulaVal.message}`
       });
     }
+
+    if (item.rol !== undefined && item.rol !== null && String(item.rol).trim() !== '') {
+      const candidateRole = String(item.rol).trim().toLowerCase();
+      if (!VALID_ROLES.includes(candidateRole)) {
+        return res.status(400).json({
+          error: `Rol inválido para el usuario en la posición ${i + 1}. Roles permitidos: ${VALID_ROLES.join(', ')}.`
+        });
+      }
+    }
+
+    if (item.foto_url !== undefined && item.foto_url !== null && String(item.foto_url).trim() !== '') {
+      if (!isValidHttpUrl(item.foto_url)) {
+        return res.status(400).json({
+          error: `URL de foto inválida para el usuario en la posición ${i + 1}.`
+        });
+      }
+    }
   }
 
   try {
@@ -673,14 +898,17 @@ app.post('/usuarios/registro-masivo', async (req, res) => {
     const usuariosParaInsertar = await Promise.all(
       nomina.map(async (usuario) => {
         const hashedPassword = await bcrypt.hash(String(usuario.cedula).trim(), saltRounds);
+        const rolVal = usuario.rol && String(usuario.rol).trim() !== ''
+          ? String(usuario.rol).trim().toLowerCase()
+          : 'alumno';
         return {
           cedula: String(usuario.cedula).trim(),
           nombre: String(usuario.nombre).trim(),
           correo: String(usuario.correo).trim(),
-          rol: usuario.rol ? String(usuario.rol).trim().toLowerCase() : 'alumno',
+          rol: rolVal,
           password: hashedPassword,
           es_primer_ingreso: true,
-          foto_url: usuario.foto_url ? String(usuario.foto_url).trim() : null
+          foto_url: usuario.foto_url && String(usuario.foto_url).trim() !== '' ? String(usuario.foto_url).trim() : null
         };
       })
     );
@@ -691,11 +919,7 @@ app.post('/usuarios/registro-masivo', async (req, res) => {
       .select('id, cedula, nombre, correo, rol, es_primer_ingreso, foto_url, created_at');
 
     if (insertError) {
-      console.error("Error al registrar nómina masiva en Supabase:", insertError);
-      return res.status(500).json({
-        error: "Error interno del servidor al registrar la nómina en la base de datos",
-        details: insertError.message
-      });
+      return safeServerError(res, "Error interno del servidor al registrar la nómina en la base de datos", insertError);
     }
 
     return res.status(201).json({
@@ -704,24 +928,12 @@ app.post('/usuarios/registro-masivo', async (req, res) => {
       usuarios: usuariosInsertados
     });
   } catch (error) {
-    console.error("Error inesperado en /usuarios/registro-masivo:", error);
-    return res.status(500).json({
-      error: "Error interno del servidor al procesar el registro masivo",
-      details: error.message
-    });
+    return safeServerError(res, "Error interno del servidor al procesar el registro masivo", error);
   }
 });
 
 // 2. Ruta para registro individual manual de usuarios
-app.post('/usuarios', async (req, res) => {
-  const userRole = normalizeRole(req.headers['x-user-role']);
-
-  if (userRole !== 'secretaria' && userRole !== 'admin') {
-    return res.status(403).json({
-      error: "Acceso denegado. Se requieren permisos de secretaría o administrador."
-    });
-  }
-
+app.post('/usuarios', verifyToken, requireRole('secretaria', 'admin'), async (req, res) => {
   const { cedula, nombre, correo, rol, foto_url, es_primer_ingreso } = req.body;
 
   if (!cedula || typeof cedula !== 'string' || !cedula.trim()) {
@@ -749,6 +961,26 @@ app.post('/usuarios', async (req, res) => {
     });
   }
 
+  let cleanRol = 'alumno';
+  if (rol !== undefined && rol !== null && String(rol).trim() !== '') {
+    cleanRol = String(rol).trim().toLowerCase();
+    if (!VALID_ROLES.includes(cleanRol)) {
+      return res.status(400).json({
+        error: `Rol inválido. Roles permitidos: ${VALID_ROLES.join(', ')}.`
+      });
+    }
+  }
+
+  let cleanFotoUrl = null;
+  if (foto_url !== undefined && foto_url !== null && String(foto_url).trim() !== '') {
+    if (!isValidHttpUrl(foto_url)) {
+      return res.status(400).json({
+        error: "El campo 'foto_url' debe ser una URL válida con esquema http:// o https://."
+      });
+    }
+    cleanFotoUrl = String(foto_url).trim();
+  }
+
   try {
     const saltRounds = 10;
     const hashedPassword = await bcrypt.hash(cedula.trim(), saltRounds);
@@ -760,21 +992,17 @@ app.post('/usuarios', async (req, res) => {
           cedula: cedula.trim(),
           nombre: nombre.trim(),
           correo: correo.trim(),
-          rol: rol ? String(rol).trim().toLowerCase() : 'alumno',
+          rol: cleanRol,
           password: hashedPassword,
           es_primer_ingreso: es_primer_ingreso !== undefined ? Boolean(es_primer_ingreso) : true,
-          foto_url: foto_url ? String(foto_url).trim() : null
+          foto_url: cleanFotoUrl
         }
       ])
       .select('id, cedula, nombre, correo, rol, es_primer_ingreso, foto_url, created_at')
       .single();
 
     if (insertError) {
-      console.error("Error al registrar usuario en Supabase:", insertError);
-      return res.status(500).json({
-        error: "Error interno del servidor al crear el usuario",
-        details: insertError.message
-      });
+      return safeServerError(res, "Error interno del servidor al crear el usuario", insertError);
     }
 
     return res.status(201).json({
@@ -782,25 +1010,14 @@ app.post('/usuarios', async (req, res) => {
       usuario: nuevoUsuario
     });
   } catch (error) {
-    console.error("Error inesperado en POST /usuarios:", error);
-    return res.status(500).json({
-      error: "Error interno del servidor al procesar el registro del usuario",
-      details: error.message
-    });
+    return safeServerError(res, "Error interno del servidor al procesar el registro del usuario", error);
   }
 });
 
-// 3. Ruta para obtener usuarios (con filtro opcional por query ?rol=valor)
-app.get('/usuarios', async (req, res) => {
-  const userRole = normalizeRole(req.headers['x-user-role']);
-
-  if (userRole !== 'secretaria' && userRole !== 'admin') {
-    return res.status(403).json({
-      error: "Acceso denegado. Se requieren permisos de secretaría o administrador."
-    });
-  }
-
+// 3. Ruta para obtener usuarios (con filtro opcional por query ?rol=valor y paginación opcional)
+app.get('/usuarios', verifyToken, requireRole('secretaria', 'admin'), async (req, res) => {
   const { rol } = req.query;
+  const pagination = parsePagination(req.query);
 
   try {
     let query = supabase
@@ -812,43 +1029,52 @@ app.get('/usuarios', async (req, res) => {
       query = query.eq('rol', rol.trim().toLowerCase());
     }
 
+    if (pagination) {
+      query = query.range(pagination.from, pagination.to);
+    }
+
     const { data: usuarios, error: fetchError } = await query;
 
     if (fetchError) {
-      console.error("Error al obtener usuarios de Supabase:", fetchError);
-      return res.status(500).json({
-        error: "Error interno del servidor al obtener los usuarios",
-        details: fetchError.message
-      });
+      return safeServerError(res, "Error interno del servidor al obtener los usuarios", fetchError);
     }
 
     return res.status(200).json(usuarios);
   } catch (error) {
-    console.error("Error inesperado en GET /usuarios:", error);
-    return res.status(500).json({
-      error: "Error interno del servidor al obtener los usuarios",
-      details: error.message
-    });
+    return safeServerError(res, "Error interno del servidor al obtener los usuarios", error);
   }
 });
 
 // 4. Ruta para actualizar la foto de perfil de un estudiante o usuario
-app.put('/usuarios/:id/foto', async (req, res) => {
+app.put('/usuarios/:id/foto', verifyToken, async (req, res) => {
   const { id } = req.params;
-  const userRole = normalizeRole(req.headers['x-user-role']);
-  const requesterId = req.headers['x-user-id'];
   const { foto_url } = req.body;
 
-  // Permiso: administración, secretaría o el propio usuario autenticado
-  const isAuthorized = 
-    userRole === 'secretaria' || 
-    userRole === 'admin' || 
-    (requesterId && String(requesterId).trim() === String(id).trim());
+  if (!isValidUUID(id)) {
+    return res.status(400).json({
+      error: "El parámetro 'id' debe ser un UUID válido."
+    });
+  }
+
+  const isAuthorized =
+    req.user.rol === 'secretaria' ||
+    req.user.rol === 'admin' ||
+    req.user.id === id;
 
   if (!isAuthorized) {
     return res.status(403).json({
-      error: "Acceso denegado. Se requieren permisos de secretaría o administrador para modificar este usuario."
+      error: "Acceso denegado. No tienes permisos para modificar este usuario."
     });
+  }
+
+  let cleanFotoUrl = null;
+  if (foto_url !== undefined && foto_url !== null && String(foto_url).trim() !== '') {
+    if (!isValidHttpUrl(foto_url)) {
+      return res.status(400).json({
+        error: "El campo 'foto_url' debe ser una URL válida con esquema http:// o https://."
+      });
+    }
+    cleanFotoUrl = String(foto_url).trim();
   }
 
   try {
@@ -858,7 +1084,11 @@ app.put('/usuarios/:id/foto', async (req, res) => {
       .eq('id', id)
       .maybeSingle();
 
-    if (fetchError || !usuario) {
+    if (fetchError) {
+      return safeServerError(res, "Error interno del servidor al consultar el usuario", fetchError);
+    }
+
+    if (!usuario) {
       return res.status(404).json({
         error: "El usuario especificado no existe."
       });
@@ -866,7 +1096,7 @@ app.put('/usuarios/:id/foto', async (req, res) => {
 
     const { data: updatedUser, error: updateError } = await supabase
       .from('usuarios')
-      .update({ foto_url: foto_url || null })
+      .update({ foto_url: cleanFotoUrl })
       .eq('id', id)
       .select('id, cedula, nombre, correo, rol, foto_url, es_primer_ingreso, created_at')
       .single();
@@ -882,23 +1112,23 @@ app.put('/usuarios/:id/foto', async (req, res) => {
       usuario: updatedUser
     });
   } catch (error) {
-    console.error("Error al actualizar foto de perfil en Supabase:", error);
-    return res.status(500).json({
-      error: "Error interno del servidor al actualizar la foto de perfil",
-      details: error.message
-    });
+    return safeServerError(res, "Error interno del servidor al actualizar la foto de perfil", error);
   }
 });
 
 // 5. Ruta para actualizar la información completa de un usuario
-app.put('/usuarios/:id', async (req, res) => {
+app.put('/usuarios/:id', verifyToken, async (req, res) => {
   const { id } = req.params;
-  const userRole = normalizeRole(req.headers['x-user-role']);
-  const requesterId = req.headers['x-user-id'];
   const { nombre, cedula, correo, rol, foto_url, password, es_primer_ingreso } = req.body;
 
-  const isSelf = requesterId && String(requesterId).trim() === String(id).trim();
-  const isAdminOrSecretaria = userRole === 'secretaria' || userRole === 'admin';
+  if (!isValidUUID(id)) {
+    return res.status(400).json({
+      error: "El parámetro 'id' debe ser un UUID válido."
+    });
+  }
+
+  const isSelf = req.user.id === id;
+  const isAdminOrSecretaria = req.user.rol === 'secretaria' || req.user.rol === 'admin';
 
   if (!isAdminOrSecretaria && !isSelf) {
     return res.status(403).json({
@@ -906,13 +1136,23 @@ app.put('/usuarios/:id', async (req, res) => {
     });
   }
 
+  if (foto_url !== undefined && foto_url !== null && String(foto_url).trim() !== '') {
+    if (!isValidHttpUrl(foto_url)) {
+      return res.status(400).json({
+        error: "El campo 'foto_url' debe ser una URL válida con esquema http:// o https://."
+      });
+    }
+  }
+
   try {
     const updatePayload = {};
     if (nombre !== undefined) updatePayload.nombre = String(nombre).trim();
     if (correo !== undefined) updatePayload.correo = String(correo).trim();
-    if (foto_url !== undefined) updatePayload.foto_url = foto_url;
-    
-    // Modificaciones administrativas restringidas
+    if (foto_url !== undefined) {
+      updatePayload.foto_url = foto_url === null || String(foto_url).trim() === '' ? null : String(foto_url).trim();
+    }
+
+    // Modificaciones administrativas restringidas a secretaría o admin
     if (isAdminOrSecretaria) {
       if (cedula !== undefined) {
         const cedulaVal = validateEcuadorianCedula(String(cedula));
@@ -923,11 +1163,20 @@ app.put('/usuarios/:id', async (req, res) => {
         }
         updatePayload.cedula = String(cedula).trim();
       }
-      if (rol !== undefined) updatePayload.rol = String(rol).trim().toLowerCase();
-      if (es_primer_ingreso !== undefined) updatePayload.es_primer_ingreso = Boolean(es_primer_ingreso);
+      if (rol !== undefined) {
+        const cleanRol = String(rol).trim().toLowerCase();
+        if (!VALID_ROLES.includes(cleanRol)) {
+          return res.status(400).json({
+            error: `Rol inválido. Roles permitidos: ${VALID_ROLES.join(', ')}.`
+          });
+        }
+        updatePayload.rol = cleanRol;
+      }
+      if (es_primer_ingreso !== undefined) {
+        updatePayload.es_primer_ingreso = Boolean(es_primer_ingreso);
+      }
     }
 
-    // Si se pasa contraseña nueva, se cifra
     if (password !== undefined && String(password).trim()) {
       const saltRounds = 10;
       updatePayload.password = await bcrypt.hash(String(password).trim(), saltRounds);
@@ -950,22 +1199,17 @@ app.put('/usuarios/:id', async (req, res) => {
       usuario: updatedUser
     });
   } catch (error) {
-    console.error("Error al actualizar usuario en Supabase:", error);
-    return res.status(500).json({
-      error: "Error interno del servidor al actualizar el usuario",
-      details: error.message
-    });
+    return safeServerError(res, "Error interno del servidor al actualizar el usuario", error);
   }
 });
 
 // 6. Ruta para eliminar un usuario por su ID
-app.delete('/usuarios/:id', async (req, res) => {
+app.delete('/usuarios/:id', verifyToken, requireRole('secretaria', 'admin'), async (req, res) => {
   const { id } = req.params;
-  const userRole = normalizeRole(req.headers['x-user-role']);
 
-  if (userRole !== 'secretaria' && userRole !== 'admin') {
-    return res.status(403).json({
-      error: "Acceso denegado. Se requieren permisos de secretaría o administrador."
+  if (!isValidUUID(id)) {
+    return res.status(400).json({
+      error: "El parámetro 'id' debe ser un UUID válido."
     });
   }
 
@@ -977,11 +1221,7 @@ app.delete('/usuarios/:id', async (req, res) => {
       .select('id, cedula, nombre, correo, rol');
 
     if (error) {
-      console.error("Error al eliminar usuario en Supabase:", error);
-      return res.status(500).json({
-        error: "Error interno del servidor al eliminar el usuario",
-        details: error.message
-      });
+      return safeServerError(res, "Error interno del servidor al eliminar el usuario", error);
     }
 
     if (!data || data.length === 0) {
@@ -995,11 +1235,7 @@ app.delete('/usuarios/:id', async (req, res) => {
       usuario: data[0]
     });
   } catch (error) {
-    console.error("Error inesperado en DELETE /usuarios/:id:", error);
-    return res.status(500).json({
-      error: "Error interno del servidor al eliminar el usuario",
-      details: error.message
-    });
+    return safeServerError(res, "Error interno del servidor al eliminar el usuario", error);
   }
 });
 
@@ -1008,7 +1244,7 @@ app.delete('/usuarios/:id', async (req, res) => {
 // =======================================================
 
 // 1. Ruta para inicio de sesión (Login de usuarios)
-app.post('/auth/login', async (req, res) => {
+app.post('/auth/login', authLimiter, async (req, res) => {
   const { cedula, password } = req.body;
 
   if (!cedula || typeof cedula !== 'string' || !cedula.trim()) {
@@ -1032,11 +1268,7 @@ app.post('/auth/login', async (req, res) => {
       .maybeSingle();
 
     if (fetchError) {
-      console.error("Error al consultar usuario en Supabase:", fetchError);
-      return res.status(500).json({
-        error: "Error interno del servidor al consultar el usuario",
-        details: fetchError.message
-      });
+      return safeServerError(res, "Error interno del servidor al consultar el usuario", fetchError);
     }
 
     if (!usuario) {
@@ -1055,7 +1287,7 @@ app.post('/auth/login', async (req, res) => {
           cedula: usuario.cedula,
           nombre: usuario.nombre,
           correo: usuario.correo,
-          rol: usuario.rol,
+          rol: normalizeRole(usuario.rol),
           foto_url: usuario.foto_url
         }
       });
@@ -1082,29 +1314,30 @@ app.post('/auth/login', async (req, res) => {
       });
     }
 
+    const publicUser = {
+      id: usuario.id,
+      cedula: usuario.cedula,
+      nombre: usuario.nombre,
+      correo: usuario.correo,
+      rol: normalizeRole(usuario.rol),
+      foto_url: usuario.foto_url
+    };
+
+    const token = signAuthToken(publicUser);
+
     return res.status(200).json({
       message: "Inicio de sesión exitoso",
       requiere_configuracion: false,
-      usuario: {
-        id: usuario.id,
-        cedula: usuario.cedula,
-        nombre: usuario.nombre,
-        correo: usuario.correo,
-        rol: usuario.rol,
-        foto_url: usuario.foto_url
-      }
+      token,
+      usuario: publicUser
     });
   } catch (error) {
-    console.error("Error inesperado en /auth/login:", error);
-    return res.status(500).json({
-      error: "Error interno del servidor durante la autenticación",
-      details: error.message
-    });
+    return safeServerError(res, "Error interno del servidor durante la autenticación", error);
   }
 });
 
 // 2. Ruta para configurar la contraseña en el primer ingreso
-app.post('/auth/primer-ingreso', async (req, res) => {
+app.post('/auth/primer-ingreso', authLimiter, async (req, res) => {
   const { cedula, nueva_password, conservar_cedula } = req.body;
 
   if (!cedula || typeof cedula !== 'string' || !cedula.trim()) {
@@ -1135,16 +1368,18 @@ app.post('/auth/primer-ingreso', async (req, res) => {
       .maybeSingle();
 
     if (fetchError) {
-      console.error("Error al consultar usuario en Supabase:", fetchError);
-      return res.status(500).json({
-        error: "Error interno del servidor al consultar el usuario",
-        details: fetchError.message
-      });
+      return safeServerError(res, "Error interno del servidor al consultar el usuario", fetchError);
     }
 
     if (!usuario) {
       return res.status(404).json({
         error: "Usuario no encontrado. Verifique la cédula proporcionada."
+      });
+    }
+
+    if (!usuario.es_primer_ingreso) {
+      return res.status(403).json({
+        error: "Esta cuenta ya fue activada. Inicia sesión con tu contraseña."
       });
     }
 
@@ -1163,301 +1398,43 @@ app.post('/auth/primer-ingreso', async (req, res) => {
       .single();
 
     if (updateError) {
-      console.error("Error al actualizar contraseña en Supabase:", updateError);
-      return res.status(500).json({
-        error: "Error al actualizar la contraseña del usuario en la base de datos",
-        details: updateError.message
-      });
+      return safeServerError(res, "Error al actualizar la contraseña del usuario en la base de datos", updateError);
     }
+
+    const token = signAuthToken(updatedData);
 
     return res.status(200).json({
       message: "Contraseña configurada exitosamente. Ya puede iniciar sesión.",
+      token,
       usuario: updatedData
     });
   } catch (error) {
-    console.error("Error inesperado en /auth/primer-ingreso:", error);
-    return res.status(500).json({
-      error: "Error interno del servidor al procesar el primer ingreso",
-      details: error.message
-    });
+    return safeServerError(res, "Error interno del servidor al procesar el primer ingreso", error);
   }
 });
 
 // =======================================================
-// MÓDULO 4: MANTENIMIENTO Y SEGUIMIENTO DE TAREAS
+// MANEJO DE RUTAS INEXISTENTES Y ERRORES GLOBALES
 // =======================================================
 
-// 1. Ruta para obtener sugerencias asignadas a mantenimiento (Aprobadas e Infraestructura)
-app.get('/sugerencias/mantenimiento', async (req, res) => {
-  const userRole = normalizeRole(req.headers['x-user-role']);
-
-  if (userRole !== 'mantenimiento' && userRole !== 'admin') {
-    return res.status(403).json({
-      error: "Acceso denegado. Se requieren permisos de mantenimiento o administrador."
-    });
-  }
-
-  try {
-    const { data, error } = await supabase
-      .from('sugerencias')
-      .select('*, usuarios (id, nombre, correo, foto_url)')
-      .eq('estado', 'aprobada')
-      .eq('categoria', 'Infraestructura')
-      .order('created_at', { ascending: false });
-
-    if (error) {
-      console.error("Error al obtener sugerencias de mantenimiento en Supabase:", error);
-      return res.status(500).json({
-        error: "Error interno del servidor al obtener las sugerencias de mantenimiento",
-        details: error.message
-      });
-    }
-
-    const processedData = data.map(sugerencia => {
-      let usuarioInfo = sugerencia.usuarios;
-      if (Array.isArray(usuarioInfo)) {
-        usuarioInfo = usuarioInfo[0] || null;
-      }
-
-      const likesCount = sugerencia.likes ?? 0;
-      const dislikesCount = sugerencia.dislikes ?? 0;
-
-      return {
-        id: sugerencia.id,
-        created_at: sugerencia.created_at,
-        titulo: sugerencia.titulo,
-        descripcion: sugerencia.descripcion,
-        categoria: sugerencia.categoria,
-        es_anonimo: Boolean(sugerencia.es_anonimo),
-        votos: likesCount,
-        likes: likesCount,
-        dislikes: dislikesCount,
-        estado: sugerencia.estado,
-        respuesta_moderador: sugerencia.respuesta_moderador || null,
-        foto_url: sugerencia.foto_url || null,
-        usuario_id: sugerencia.usuario_id,
-        usuarios: usuarioInfo ? {
-          id: usuarioInfo.id,
-          nombre: usuarioInfo.nombre,
-          correo: usuarioInfo.correo,
-          foto_url: usuarioInfo.foto_url
-        } : null
-      };
-    });
-
-    return res.status(200).json({
-      message: "Sugerencias de mantenimiento recuperadas exitosamente",
-      data: processedData
-    });
-  } catch (error) {
-    console.error("Error inesperado en GET /sugerencias/mantenimiento:", error);
-    return res.status(500).json({
-      error: "Error interno del servidor al obtener las sugerencias de mantenimiento",
-      details: error.message
-    });
-  }
+app.use((req, res) => {
+  res.status(404).json({
+    error: `Ruta no encontrada: ${req.method} ${req.originalUrl}`
+  });
 });
 
-// 2. Ruta para actualizar el estado de una sugerencia (ej. en_proceso, realizada)
-app.patch('/sugerencias/:id/estado', async (req, res) => {
-  const { id } = req.params;
-  const userRole = normalizeRole(req.headers['x-user-role']);
-  const { estado } = req.body;
-
-  if (userRole !== 'mantenimiento' && userRole !== 'admin') {
-    return res.status(403).json({
-      error: "Acceso denegado. Se requieren permisos de mantenimiento o administrador."
-    });
-  }
-
-  if (!estado || typeof estado !== 'string' || !estado.trim()) {
+app.use((err, req, res, _next) => {
+  if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
     return res.status(400).json({
-      error: "El campo 'estado' es obligatorio."
+      error: "JSON malformado en el cuerpo de la petición."
     });
   }
-
-  try {
-    const { data: updatedData, error: updateError } = await supabase
-      .from('sugerencias')
-      .update({ estado: estado.trim() })
-      .eq('id', id)
-      .select('id, titulo, estado, categoria')
-      .maybeSingle();
-
-    if (updateError) {
-      console.error("Error al actualizar estado en Supabase:", updateError);
-      return res.status(500).json({
-        error: "Error interno del servidor al actualizar el estado de la sugerencia",
-        details: updateError.message
-      });
-    }
-
-    if (!updatedData) {
-      return res.status(404).json({
-        error: "La sugerencia especificada no existe."
-      });
-    }
-
-    return res.status(200).json({
-      message: "Estado de la sugerencia actualizado exitosamente",
-      id: updatedData.id,
-      estado: updatedData.estado,
-      data: updatedData
-    });
-  } catch (error) {
-    console.error("Error inesperado en PATCH /sugerencias/:id/estado:", error);
-    return res.status(500).json({
-      error: "Error interno del servidor al actualizar el estado de la sugerencia",
-      details: error.message
+  if (err?.type === 'entity.too.large') {
+    return res.status(413).json({
+      error: "El cuerpo de la petición excede el límite permitido de 1MB."
     });
   }
-});
-
-// 3. Ruta para obtener todas las tareas de mantenimiento
-app.get('/mantenimiento/tareas', async (req, res) => {
-  const userRole = normalizeRole(req.headers['x-user-role']);
-
-  if (userRole !== 'mantenimiento' && userRole !== 'admin') {
-    return res.status(403).json({
-      error: "Acceso denegado. Se requieren permisos de mantenimiento o administrador."
-    });
-  }
-
-  try {
-    const { data: tareas, error } = await supabase
-      .from('tareas_mantenimiento')
-      .select('*, sugerencias (id, titulo, categoria, estado), usuarios:creado_por (id, nombre, correo)')
-      .order('created_at', { ascending: false });
-
-    if (error) {
-      console.error("Error al obtener tareas de mantenimiento:", error);
-      return res.status(500).json({
-        error: "Error interno al obtener las tareas de mantenimiento",
-        details: error.message
-      });
-    }
-
-    return res.status(200).json({
-      message: "Tareas de mantenimiento obtenidas exitosamente",
-      tareas
-    });
-  } catch (error) {
-    console.error("Error inesperado en GET /mantenimiento/tareas:", error);
-    return res.status(500).json({
-      error: "Error interno del servidor al obtener las tareas",
-      details: error.message
-    });
-  }
-});
-
-// 4. Ruta para crear una nueva tarea de mantenimiento
-app.post('/mantenimiento/tareas', async (req, res) => {
-  const userRole = normalizeRole(req.headers['x-user-role']);
-
-  if (userRole !== 'mantenimiento' && userRole !== 'admin') {
-    return res.status(403).json({
-      error: "Acceso denegado. Se requieren permisos de mantenimiento o administrador."
-    });
-  }
-
-  const { sugerencia_id, titulo, creado_por } = req.body;
-
-  if (!sugerencia_id || typeof sugerencia_id !== 'string' || !sugerencia_id.trim()) {
-    return res.status(400).json({
-      error: "El campo 'sugerencia_id' es obligatorio."
-    });
-  }
-
-  if (!titulo || typeof titulo !== 'string' || !titulo.trim()) {
-    return res.status(400).json({
-      error: "El campo 'titulo' es obligatorio."
-    });
-  }
-
-  if (!creado_por || typeof creado_por !== 'string' || !creado_por.trim()) {
-    return res.status(400).json({
-      error: "El campo 'creado_por' es obligatorio."
-    });
-  }
-
-  try {
-    const { data: nuevaTarea, error: insertError } = await supabase
-      .from('tareas_mantenimiento')
-      .insert([
-        {
-          sugerencia_id: sugerencia_id.trim(),
-          titulo: titulo.trim(),
-          creado_por: creado_por.trim(),
-          estado: 'en_proceso'
-        }
-      ])
-      .select()
-      .single();
-
-    if (insertError) {
-      console.error("Error al registrar tarea de mantenimiento en Supabase:", insertError);
-      return res.status(500).json({
-        error: "Error interno del servidor al registrar la tarea de mantenimiento",
-        details: insertError.message
-      });
-    }
-
-    return res.status(201).json({
-      message: "Tarea de mantenimiento creada exitosamente",
-      tarea: nuevaTarea
-    });
-  } catch (error) {
-    console.error("Error inesperado en POST /mantenimiento/tareas:", error);
-    return res.status(500).json({
-      error: "Error interno del servidor al crear la tarea de mantenimiento",
-      details: error.message
-    });
-  }
-});
-
-// 5. Ruta para eliminar una tarea de mantenimiento por su ID
-app.delete('/mantenimiento/tareas/:id', async (req, res) => {
-  const { id } = req.params;
-  const userRole = normalizeRole(req.headers['x-user-role']);
-
-  if (userRole !== 'mantenimiento' && userRole !== 'admin') {
-    return res.status(403).json({
-      error: "Acceso denegado. Se requieren permisos de mantenimiento o administrador."
-    });
-  }
-
-  try {
-    const { data, error } = await supabase
-      .from('tareas_mantenimiento')
-      .delete()
-      .eq('id', id)
-      .select();
-
-    if (error) {
-      console.error("Error al eliminar tarea de mantenimiento en Supabase:", error);
-      return res.status(500).json({
-        error: "Error interno del servidor al eliminar la tarea de mantenimiento",
-        details: error.message
-      });
-    }
-
-    if (!data || data.length === 0) {
-      return res.status(404).json({
-        error: "No se encontró ninguna tarea de mantenimiento con el ID proporcionado."
-      });
-    }
-
-    return res.status(200).json({
-      message: "Tarea de mantenimiento eliminada exitosamente",
-      tarea: data[0]
-    });
-  } catch (error) {
-    console.error("Error inesperado en DELETE /mantenimiento/tareas/:id:", error);
-    return res.status(500).json({
-      error: "Error interno del servidor al eliminar la tarea de mantenimiento",
-      details: error.message
-    });
-  }
+  return safeServerError(res, "Error interno inesperado del servidor", err);
 });
 
 // Iniciar servidor en el puerto y host configurados

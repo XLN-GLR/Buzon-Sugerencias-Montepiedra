@@ -198,13 +198,13 @@ Se resolvió el bug crítico de falsos positivos en palabras legítimas como "co
 ---
 
 ## [2026-11-04] Delegación de Validación Anti-Profanity y Manejo HTTP 400 en SuggestionForm
-**Estado:** 🟡 Pendiente
+**Estado:** 🟢 Completado
 
 ### Contexto de UI
 En el formulario de creación de sugerencias (`SuggestionForm.jsx`), se eliminó la validación local estática con `.includes()` para erradicar el problema de Scunthorpe (bloqueo erróneo de términos legítimos como "Computadora"). La validación de contenido inapropiado se delega por completo al backend, gestionando la respuesta de error HTTP 400 para mostrar una alerta visual clara al usuario sin interrumpir el flujo cuando se envían términos válidos.
 
 ### Endpoints solicitados
-- [ ] `POST /sugerencias`
+- [x] `POST /sugerencias`
   - **Params / Query:** Ninguno
   - **Headers:** `x-user-role: alumno`
   - **Request Body:**
@@ -249,19 +249,19 @@ En el formulario de creación de sugerencias (`SuggestionForm.jsx`), se eliminó
     ```
 
 ### Cambios en Base de Datos sugeridos
-- [ ] Ninguno (la persistencia en la tabla `sugerencias` mantiene la estructura existente).
+- [x] Ninguno (la persistencia en la tabla `sugerencias` mantiene la estructura existente).
 
 
 ---
 
 ## [2026-11-04] Intercepción y Gestión UI de Rate Limiting (HTTP 429) en Sugerencias y Comentarios
-**Estado:** 🟡 Pendiente
+**Estado:** 🟢 Completado
 
 ### Contexto de UI
 Se actualizó la gestión de errores en `SuggestionForm.jsx` y `Board.jsx` (modal de comentarios) para capturar y mostrar claramente las respuestas HTTP 429 (Too Many Requests). La interfaz despliega alertas de aviso/tiempo amigables (con icono ⏳ y estilo visual diferenciado), preserva los textos ingresados por el usuario para evitar pérdida de datos y desactiva los estados de carga de los botones.
 
 ### Endpoints solicitados
-- [ ] `POST /sugerencias`
+- [x] `POST /sugerencias`
   - **Params / Query:** Ninguno
   - **Headers:** `x-user-role: alumno`, `x-user-id: <usuario_id>`
   - **Request Body:**
@@ -281,7 +281,7 @@ Se actualizó la gestión de errores en `SuggestionForm.jsx` y `Board.jsx` (moda
     }
     ```
 
-- [ ] `POST /sugerencias/:id/comentarios`
+- [x] `POST /sugerencias/:id/comentarios`
   - **Params / Query:** `id` (Path param - ID de sugerencia)
   - **Headers:** `x-user-role: alumno`, `x-user-id: <usuario_id>`
   - **Request Body:**
@@ -299,7 +299,7 @@ Se actualizó la gestión de errores en `SuggestionForm.jsx` y `Board.jsx` (moda
     ```
 
 ### Cambios en Base de Datos sugeridos
-- [ ] Ninguno (la limitación de tasa se gestiona perimetralmente en memoria/middleware con `express-rate-limit`).
+- [x] Ninguno (la limitación de tasa se gestiona perimetralmente en memoria/middleware con `express-rate-limit`).
 
 
 ---
@@ -351,13 +351,13 @@ En el Panel de Moderación (`Dashboard.jsx`), se integró un modal interactivo p
 ---
 
 ## [2026-11-07] Eliminación Definitiva de Comentarios en Moderación
-**Estado:** 🟡 Pendiente
+**Estado:** 🟢 Completado
 
 ### Contexto de UI
 En el modal de moderación institucional (`Dashboard.jsx`), se integró el módulo de debate permitiendo a profesores y administradores supervisar las intervenciones y eliminar de forma permanente comentarios que infrinjan las normas institucionales. Se descartó la funcionalidad de ocultar comentarios en favor del borrado directo.
 
 ### Endpoints solicitados
-- [ ] `DELETE /sugerencias/:id/comentarios/:comentarioId`
+- [x] `DELETE /sugerencias/:id/comentarios/:comentarioId`
   - **Params / Query:** 
     - `id`: Path param (UUID o ID de la propuesta/sugerencia)
     - `comentarioId`: Path param (UUID o ID del comentario a remover)
@@ -380,4 +380,4 @@ En el modal de moderación institucional (`Dashboard.jsx`), se integró el módu
     ```
 
 ### Cambios en Base de Datos sugeridos
-- [ ] Ejecutar `DELETE FROM comentarios_sugerencias WHERE id = $comentarioId AND sugerencia_id = $id` o cascada referencial correspondiente en Supabase/PostgreSQL.
+- [x] Ejecutar `DELETE FROM comentarios_sugerencias WHERE id = $comentarioId AND sugerencia_id = $id` o cascada referencial correspondiente en Supabase/PostgreSQL.

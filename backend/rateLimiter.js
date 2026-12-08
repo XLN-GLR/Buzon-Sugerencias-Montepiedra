@@ -1,50 +1,34 @@
 import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
+import { normalizeRole } from './authMiddleware.js';
 
 /**
- * Determina si el usuario que realiza la petición está exento de limitación de tasa.
- * La limitación aplica únicamente a los estudiantes ('alumno').
- * Docentes, profesores, administradores, secretaría, mantenimiento y cualquier rol directivo quedan exentos.
+ * Determina si el usuario autenticado está exento de limitación de tasa.
+ * Prioriza req.user?.rol proveniente del JWT verificado.
+ * Solo exime si el rol normalizado es distinto de 'alumno'.
+ * Si no hay usuario autenticado, aplica el límite.
  *
  * @param {import('express').Request} req
  * @returns {boolean}
  */
 export const isExemptRole = (req) => {
-  //return true;// saltar el limitador para hacer pruebas
-  const rawRole =
-    req.headers?.['x-user-role'] ||
-    req.body?.userRole ||
-    req.body?.rol ||
-    req.user?.rol ||
-    req.user?.role;
-
-  if (!rawRole || rawRole === 'undefined' || rawRole === 'null') {
-    // Si no se especifica rol, se considera 'alumno' por defecto (aplica el límite)
+  if (!req.user?.rol) {
     return false;
   }
 
-  const role = String(rawRole).trim().toLowerCase();
-  // Cualquier rol distinto de 'alumno' queda exento de las restricciones
+  const role = normalizeRole(req.user.rol);
   return role !== 'alumno';
 };
 
 /**
  * Generador de claves para entornos de red institucional compartida (NAT).
- * Prioriza el ID de usuario desde el cuerpo de la petición, encabezados o token/sesión.
- * Recurre a la dirección IP solo si no existe ningún identificador de usuario disponible.
+ * Prioriza req.user?.id proveniente del JWT verificado y recurre a ipKeyGenerator(clientIp).
  *
  * @param {import('express').Request} req
  * @returns {string}
  */
 export const customKeyGenerator = (req) => {
-  const rawUserId =
-    req.body?.usuario_id ||
-    req.headers?.['x-user-id'] ||
-    req.user?.id ||
-    req.user?.usuario_id ||
-    req.query?.usuario_id;
-
-  if (rawUserId && rawUserId !== 'undefined' && rawUserId !== 'null') {
-    const trimmed = String(rawUserId).trim();
+  if (req.user?.id) {
+    const trimmed = String(req.user.id).trim();
     if (trimmed.length > 0) {
       return `user:${trimmed}`;
     }
@@ -53,6 +37,24 @@ export const customKeyGenerator = (req) => {
   const clientIp = req.ip || req.socket?.remoteAddress || '127.0.0.1';
   return ipKeyGenerator(clientIp);
 };
+
+/**
+ * Limitador para endpoints de autenticación (/auth/login, /auth/primer-ingreso):
+ * - Ventana: 15 minutos (15 * 60 * 1000 ms)
+ * - Cupo: 10 intentos por ventana
+ */
+export const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: {
+    error: "Demasiados intentos de autenticación. Por favor, espera 15 minutos."
+  },
+  handler: (req, res, next, options) => {
+    res.status(options.statusCode).json(options.message);
+  }
+});
 
 /**
  * Limitador para creación de sugerencias:
@@ -99,6 +101,7 @@ export const commentLimiter = rateLimit({
 });
 
 export default {
+  authLimiter,
   suggestionLimiter,
   commentLimiter,
   customKeyGenerator,
