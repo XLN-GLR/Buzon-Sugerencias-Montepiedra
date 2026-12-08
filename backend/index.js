@@ -1,10 +1,13 @@
+import crypto from 'crypto';
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 import bcrypt from 'bcrypt';
+import multer from 'multer';
 import { createClient } from '@supabase/supabase-js';
 import { hasProfanity } from './profanityFilter.js';
 import { Config } from './config.js';
+import { isEmailConfigured, sendPasswordResetEmail } from './emailService.js';
 import {
   normalizeRole,
   signAuthToken,
@@ -112,6 +115,156 @@ const parsePagination = (query) => {
   return { from, to };
 };
 
+const ALLOWED_IMAGE_MIME_TYPES = {
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp'
+};
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 3 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (ALLOWED_IMAGE_MIME_TYPES[file.mimetype]) {
+      return cb(null, true);
+    }
+    const err = new Error('Formato de imagen no permitido. Solo se aceptan JPEG, PNG o WEBP.');
+    err.code = 'INVALID_IMAGE_TYPE';
+    return cb(err);
+  }
+});
+
+/**
+ * Obtiene el conteo de comentarios por sugerencia en una sola consulta.
+ * @param {Array<{ id: string }>} records
+ * @returns {Promise<Record<string, number>>}
+ */
+const attachCommentCounts = async (records) => {
+  const countsMap = {};
+  const ids = (records || []).map((r) => r.id).filter(Boolean);
+  if (ids.length === 0) return countsMap;
+
+  const { data: comentariosRows, error } = await supabase
+    .from('comentarios_sugerencias')
+    .select('sugerencia_id')
+    .in('sugerencia_id', ids);
+
+  if (!error && comentariosRows) {
+    comentariosRows.forEach((c) => {
+      countsMap[c.sugerencia_id] = (countsMap[c.sugerencia_id] || 0) + 1;
+    });
+  }
+  return countsMap;
+};
+
+/**
+ * Crea una notificación interna sin interrumpir el flujo principal si falla.
+ * @param {{ usuario_id?: string | null, sugerencia_id?: string | null, titulo: string, mensaje: string }} params
+ * @returns {Promise<void>}
+ */
+const createNotification = async ({ usuario_id, sugerencia_id, titulo, mensaje }) => {
+  if (!usuario_id) return;
+  try {
+    const { error } = await supabase
+      .from('notificaciones')
+      .insert([
+        {
+          usuario_id,
+          sugerencia_id: sugerencia_id || null,
+          titulo,
+          mensaje,
+          leida: false
+        }
+      ]);
+    if (error) {
+      console.warn('[Notificaciones] No se pudo registrar la notificación:', error.message);
+    }
+  } catch (err) {
+    console.warn('[Notificaciones] Error inesperado al crear notificación:', err?.message || err);
+  }
+};
+
+/**
+ * Busca un usuario por correo (insensible a mayúsculas) o por cédula.
+ * @param {{ correo?: unknown, cedula?: unknown, selectFields: string }} params
+ * @returns {Promise<{ data: any, error: any }>}
+ */
+const findUserByCorreoOrCedula = async ({ correo, cedula, selectFields }) => {
+  const cleanCorreo = typeof correo === 'string' ? correo.trim() : '';
+  const cleanCedula = typeof cedula === 'string' ? cedula.trim() : '';
+
+  let query = supabase.from('usuarios').select(selectFields);
+  if (cleanCorreo) {
+    query = query.ilike('correo', cleanCorreo);
+  } else {
+    query = query.eq('cedula', cleanCedula);
+  }
+  return query.maybeSingle();
+};
+
+/**
+ * Valida y normaliza los campos de creación o edición de una sugerencia.
+ * @param {{ titulo?: unknown, descripcion?: unknown, categoria?: unknown, foto_url?: unknown }} body
+ * @param {{ requireAll?: boolean }} [options]
+ * @returns {{ error?: string, cleanTitulo?: string, cleanDescripcion?: string, cleanCategoria?: string, cleanFotoUrl?: string | null }}
+ */
+const validateSuggestionPayload = ({ titulo, descripcion, categoria, foto_url }, { requireAll = true } = {}) => {
+  const result = {};
+
+  if (requireAll || titulo !== undefined) {
+    if (!titulo || typeof titulo !== 'string' || !titulo.trim()) {
+      return { error: requireAll
+        ? "Faltan campos obligatorios. Debes proporcionar: titulo, descripcion y categoria."
+        : "El campo 'titulo' no puede estar vacío." };
+    }
+    const cleanTitulo = titulo.trim();
+    if (cleanTitulo.length > 150) {
+      return { error: "El título no puede exceder los 150 caracteres." };
+    }
+    result.cleanTitulo = cleanTitulo;
+  }
+
+  if (requireAll || descripcion !== undefined) {
+    if (!descripcion || typeof descripcion !== 'string' || !descripcion.trim()) {
+      return { error: requireAll
+        ? "Faltan campos obligatorios. Debes proporcionar: titulo, descripcion y categoria."
+        : "El campo 'descripcion' no puede estar vacía." };
+    }
+    const cleanDescripcion = descripcion.trim();
+    if (cleanDescripcion.length > 2000) {
+      return { error: "La descripción no puede exceder los 2000 caracteres." };
+    }
+    result.cleanDescripcion = cleanDescripcion;
+  }
+
+  if (requireAll || categoria !== undefined) {
+    if (!categoria || typeof categoria !== 'string' || !categoria.trim()) {
+      return { error: requireAll
+        ? "Faltan campos obligatorios. Debes proporcionar: titulo, descripcion y categoria."
+        : "El campo 'categoria' no puede estar vacío." };
+    }
+    const cleanCategoria = categoria.trim();
+    if (cleanCategoria.length > 50) {
+      return { error: "La categoría no puede exceder los 50 caracteres." };
+    }
+    result.cleanCategoria = cleanCategoria;
+  }
+
+  if (foto_url !== undefined) {
+    if (foto_url === null || String(foto_url).trim() === '') {
+      result.cleanFotoUrl = null;
+    } else if (!isValidHttpUrl(foto_url)) {
+      return { error: "El campo 'foto_url' debe ser una URL válida con esquema http:// o https://." };
+    } else {
+      result.cleanFotoUrl = String(foto_url).trim();
+    }
+  } else if (requireAll) {
+    result.cleanFotoUrl = null;
+  }
+
+  return result;
+};
+
 // Ruta de comprobación de estado
 app.get('/', (req, res) => {
   res.json({
@@ -196,44 +349,13 @@ const validateEcuadorianCedula = (cedula) => {
 // 1. Ruta para crear una nueva sugerencia
 app.post('/sugerencias', verifyToken, suggestionLimiter, async (req, res) => {
   const { titulo, descripcion, categoria, es_anonimo, foto_url } = req.body;
+  const validated = validateSuggestionPayload({ titulo, descripcion, categoria, foto_url }, { requireAll: true });
 
-  if (!titulo || typeof titulo !== 'string' || !titulo.trim() ||
-      !descripcion || typeof descripcion !== 'string' || !descripcion.trim() ||
-      !categoria || typeof categoria !== 'string' || !categoria.trim()) {
-    return res.status(400).json({
-      error: "Faltan campos obligatorios. Debes proporcionar: titulo, descripcion y categoria."
-    });
+  if (validated.error) {
+    return res.status(400).json({ error: validated.error });
   }
 
-  const cleanTitulo = titulo.trim();
-  const cleanDescripcion = descripcion.trim();
-  const cleanCategoria = categoria.trim();
-
-  if (cleanTitulo.length > 150) {
-    return res.status(400).json({
-      error: "El título no puede exceder los 150 caracteres."
-    });
-  }
-  if (cleanDescripcion.length > 2000) {
-    return res.status(400).json({
-      error: "La descripción no puede exceder los 2000 caracteres."
-    });
-  }
-  if (cleanCategoria.length > 50) {
-    return res.status(400).json({
-      error: "La categoría no puede exceder los 50 caracteres."
-    });
-  }
-
-  let cleanFotoUrl = null;
-  if (foto_url !== undefined && foto_url !== null && String(foto_url).trim() !== '') {
-    if (!isValidHttpUrl(foto_url)) {
-      return res.status(400).json({
-        error: "El campo 'foto_url' debe ser una URL válida con esquema http:// o https://."
-      });
-    }
-    cleanFotoUrl = String(foto_url).trim();
-  }
+  const { cleanTitulo, cleanDescripcion, cleanCategoria, cleanFotoUrl } = validated;
 
   // Validación de lenguaje inapropiado (una sola evaluación combinada para optimizar consumo de API)
   if (await hasProfanity(`${cleanTitulo}\n${cleanDescripcion}`)) {
@@ -279,6 +401,58 @@ app.post('/sugerencias', verifyToken, suggestionLimiter, async (req, res) => {
   }
 });
 
+// 2.0 Ruta para obtener las sugerencias propias del usuario autenticado (incluyendo anónimas)
+app.get('/sugerencias/mias', verifyToken, async (req, res) => {
+  const pagination = parsePagination(req.query);
+
+  try {
+    let query = supabase
+      .from('sugerencias')
+      .select('*')
+      .eq('usuario_id', req.user.id)
+      .order('created_at', { ascending: false });
+
+    if (pagination) {
+      query = query.range(pagination.from, pagination.to);
+    }
+
+    const { data, error } = await query;
+    if (error) {
+      throw error;
+    }
+
+    const commentsCountMap = await attachCommentCounts(data);
+    const processedData = (data || []).map((sugerencia) => {
+      const likesCount = sugerencia.likes ?? 0;
+      const dislikesCount = sugerencia.dislikes ?? 0;
+
+      return {
+        id: sugerencia.id,
+        created_at: sugerencia.created_at,
+        titulo: sugerencia.titulo,
+        descripcion: sugerencia.descripcion,
+        categoria: sugerencia.categoria,
+        es_anonimo: Boolean(sugerencia.es_anonimo),
+        votos: likesCount,
+        likes: likesCount,
+        dislikes: dislikesCount,
+        comentarios_count: commentsCountMap[sugerencia.id] || 0,
+        estado: sugerencia.estado || 'pendiente',
+        respuesta_moderador: sugerencia.respuesta_moderador || null,
+        foto_url: sugerencia.foto_url || null,
+        usuario_id: sugerencia.usuario_id
+      };
+    });
+
+    return res.status(200).json({
+      message: "Mis sugerencias recuperadas exitosamente",
+      data: processedData
+    });
+  } catch (error) {
+    return safeServerError(res, "Error interno del servidor al obtener tus sugerencias", error);
+  }
+});
+
 // 2. Ruta para obtener todas las sugerencias con estado del voto del usuario activo
 app.get('/sugerencias', optionalAuth, async (req, res) => {
   const userRole = req.user ? req.user.rol : null;
@@ -302,21 +476,7 @@ app.get('/sugerencias', optionalAuth, async (req, res) => {
     }
 
     const sugerenciaIds = (data || []).map((s) => s.id);
-
-    // Contar comentarios por sugerencia en una sola consulta (sin N+1)
-    const commentsCountMap = {};
-    if (sugerenciaIds.length > 0) {
-      const { data: comentariosRows, error: comentariosError } = await supabase
-        .from('comentarios_sugerencias')
-        .select('sugerencia_id')
-        .in('sugerencia_id', sugerenciaIds);
-
-      if (!comentariosError && comentariosRows) {
-        comentariosRows.forEach((c) => {
-          commentsCountMap[c.sugerencia_id] = (commentsCountMap[c.sugerencia_id] || 0) + 1;
-        });
-      }
-    }
+    const commentsCountMap = await attachCommentCounts(data);
 
     // Obtener mapa de votos del usuario autenticado
     const userVotesMap = {};
@@ -555,7 +715,7 @@ app.patch('/sugerencias/:id/moderacion', verifyToken, requireRole('profesor', 'a
   try {
     const { data: sugerencia, error: fetchError } = await supabase
       .from('sugerencias')
-      .select('id')
+      .select('id, usuario_id, titulo, estado, respuesta_moderador')
       .eq('id', id)
       .maybeSingle();
 
@@ -586,6 +746,23 @@ app.patch('/sugerencias/:id/moderacion', verifyToken, requireRole('profesor', 'a
       throw updateError;
     }
 
+    const estadoCambio = estado !== undefined && updatedData.estado !== sugerencia.estado;
+    const respuestaCambio = respuesta_moderador !== undefined
+      && Boolean(updatedData.respuesta_moderador)
+      && updatedData.respuesta_moderador !== sugerencia.respuesta_moderador;
+
+    if (sugerencia.usuario_id && (estadoCambio || respuestaCambio)) {
+      const detalles = [];
+      if (estadoCambio) detalles.push(`estado cambiado a "${updatedData.estado}"`);
+      if (respuestaCambio) detalles.push('se agregó una respuesta del moderador');
+      await createNotification({
+        usuario_id: sugerencia.usuario_id,
+        sugerencia_id: sugerencia.id,
+        titulo: 'Actualización en tu sugerencia',
+        mensaje: `Tu sugerencia "${sugerencia.titulo || 'sin título'}" fue actualizada (${detalles.join(' y ')}).`
+      });
+    }
+
     return res.status(200).json({
       message: "Sugerencia moderada exitosamente",
       id: updatedData.id,
@@ -597,8 +774,99 @@ app.patch('/sugerencias/:id/moderacion', verifyToken, requireRole('profesor', 'a
   }
 });
 
-// 5. Ruta para eliminar una sugerencia por su ID (Solo Admin)
-app.delete('/sugerencias/:id', verifyToken, requireRole('admin'), async (req, res) => {
+// 4.1 Ruta para editar una sugerencia propia mientras esté en estado pendiente
+app.put('/sugerencias/:id', verifyToken, async (req, res) => {
+  const { id } = req.params;
+  const { titulo, descripcion, categoria, foto_url, es_anonimo } = req.body;
+
+  if (!isValidUUID(id)) {
+    return res.status(400).json({
+      error: "El parámetro 'id' debe ser un UUID válido."
+    });
+  }
+
+  const validated = validateSuggestionPayload(
+    { titulo, descripcion, categoria, foto_url },
+    { requireAll: false }
+  );
+
+  if (validated.error) {
+    return res.status(400).json({ error: validated.error });
+  }
+
+  try {
+    const { data: sugerencia, error: fetchError } = await supabase
+      .from('sugerencias')
+      .select('id, usuario_id, estado, titulo, descripcion, categoria, foto_url, es_anonimo')
+      .eq('id', id)
+      .maybeSingle();
+
+    if (fetchError) {
+      return safeServerError(res, "Error interno del servidor al consultar la sugerencia", fetchError);
+    }
+
+    if (!sugerencia) {
+      return res.status(404).json({
+        error: "No se encontró ninguna sugerencia con el ID proporcionado."
+      });
+    }
+
+    if (sugerencia.usuario_id !== req.user.id) {
+      return res.status(403).json({
+        error: "No tienes permisos para editar esta sugerencia."
+      });
+    }
+
+    if (String(sugerencia.estado).toLowerCase() !== 'pendiente') {
+      return res.status(409).json({
+        error: "Solo puedes editar sugerencias que aún están en estado pendiente."
+      });
+    }
+
+    const nextTitulo = validated.cleanTitulo ?? sugerencia.titulo;
+    const nextDescripcion = validated.cleanDescripcion ?? sugerencia.descripcion;
+
+    if (await hasProfanity(`${nextTitulo}\n${nextDescripcion}`)) {
+      return res.status(400).json({
+        error: "Contenido inapropiado detectado. Por favor, mantenga un lenguaje respetuoso."
+      });
+    }
+
+    const updatePayload = {};
+    if (validated.cleanTitulo !== undefined) updatePayload.titulo = validated.cleanTitulo;
+    if (validated.cleanDescripcion !== undefined) updatePayload.descripcion = validated.cleanDescripcion;
+    if (validated.cleanCategoria !== undefined) updatePayload.categoria = validated.cleanCategoria;
+    if (foto_url !== undefined) updatePayload.foto_url = validated.cleanFotoUrl;
+    if (es_anonimo !== undefined) updatePayload.es_anonimo = Boolean(es_anonimo);
+
+    if (Object.keys(updatePayload).length === 0) {
+      return res.status(400).json({
+        error: "Debes proporcionar al menos un campo para actualizar."
+      });
+    }
+
+    const { data, error: updateError } = await supabase
+      .from('sugerencias')
+      .update(updatePayload)
+      .eq('id', id)
+      .select()
+      .single();
+
+    if (updateError) {
+      throw updateError;
+    }
+
+    return res.status(200).json({
+      message: "Sugerencia actualizada exitosamente",
+      data
+    });
+  } catch (error) {
+    return safeServerError(res, "Error interno del servidor al actualizar la sugerencia", error);
+  }
+});
+
+// 5. Ruta para eliminar una sugerencia por su ID (Admin siempre, o autor mientras esté pendiente)
+app.delete('/sugerencias/:id', verifyToken, async (req, res) => {
   const { id } = req.params;
 
   if (!isValidUUID(id)) {
@@ -608,6 +876,38 @@ app.delete('/sugerencias/:id', verifyToken, requireRole('admin'), async (req, re
   }
 
   try {
+    const { data: sugerencia, error: fetchError } = await supabase
+      .from('sugerencias')
+      .select('id, usuario_id, estado')
+      .eq('id', id)
+      .maybeSingle();
+
+    if (fetchError) {
+      return safeServerError(res, "Error interno del servidor al consultar la sugerencia", fetchError);
+    }
+
+    if (!sugerencia) {
+      return res.status(404).json({
+        error: "No se encontró ninguna sugerencia con el ID proporcionado."
+      });
+    }
+
+    const isAdmin = req.user.rol === 'admin';
+    const isOwner = sugerencia.usuario_id === req.user.id;
+
+    if (!isAdmin) {
+      if (!isOwner) {
+        return res.status(403).json({
+          error: "No tienes permisos para eliminar esta sugerencia."
+        });
+      }
+      if (String(sugerencia.estado).toLowerCase() !== 'pendiente') {
+        return res.status(403).json({
+          error: "Solo puedes eliminar tus sugerencias mientras estén en estado pendiente."
+        });
+      }
+    }
+
     const { data, error } = await supabase
       .from('sugerencias')
       .delete()
@@ -618,15 +918,9 @@ app.delete('/sugerencias/:id', verifyToken, requireRole('admin'), async (req, re
       throw error;
     }
 
-    if (!data || data.length === 0) {
-      return res.status(404).json({
-        error: "No se encontró ninguna sugerencia con el ID proporcionado."
-      });
-    }
-
     return res.status(200).json({
       message: "Sugerencia eliminada exitosamente",
-      data: data[0]
+      data: data?.[0] || sugerencia
     });
   } catch (error) {
     return safeServerError(res, "Error interno del servidor al eliminar la sugerencia", error);
@@ -727,7 +1021,7 @@ app.post('/sugerencias/:id/comentarios', verifyToken, commentLimiter, async (req
   try {
     const { data: sugerencia, error: sugError } = await supabase
       .from('sugerencias')
-      .select('id')
+      .select('id, usuario_id, titulo')
       .eq('id', id)
       .maybeSingle();
 
@@ -760,6 +1054,16 @@ app.post('/sugerencias/:id/comentarios', verifyToken, commentLimiter, async (req
     let usuarioInfo = data.usuarios;
     if (Array.isArray(usuarioInfo)) {
       usuarioInfo = usuarioInfo[0] || null;
+    }
+
+    if (sugerencia.usuario_id && sugerencia.usuario_id !== req.user.id) {
+      const autorComentario = usuarioInfo?.nombre || 'Alguien';
+      await createNotification({
+        usuario_id: sugerencia.usuario_id,
+        sugerencia_id: sugerencia.id,
+        titulo: 'Nuevo comentario en tu sugerencia',
+        mensaje: `${autorComentario} comentó en tu sugerencia "${sugerencia.titulo || 'sin título'}".`
+      });
     }
 
     const createdComment = {
@@ -1413,6 +1717,307 @@ app.post('/auth/primer-ingreso', authLimiter, async (req, res) => {
   }
 });
 
+// 3. Ruta para solicitar código de recuperación de contraseña
+app.post('/auth/olvide-contrasena', authLimiter, async (req, res) => {
+  const { correo, cedula } = req.body;
+  const hasCorreo = typeof correo === 'string' && correo.trim().length > 0;
+  const hasCedula = typeof cedula === 'string' && cedula.trim().length > 0;
+
+  if (!hasCorreo && !hasCedula) {
+    return res.status(400).json({
+      error: "Debes proporcionar tu correo institucional o tu número de cédula."
+    });
+  }
+
+  const genericResponse = {
+    message: "Si la cuenta existe, se ha enviado un código de verificación al correo institucional."
+  };
+
+  try {
+    const { data: usuario, error: fetchError } = await findUserByCorreoOrCedula({
+      correo,
+      cedula,
+      selectFields: 'id, nombre, correo'
+    });
+
+    if (fetchError) {
+      return safeServerError(res, "Error interno del servidor al consultar el usuario", fetchError);
+    }
+
+    if (!usuario || typeof usuario.correo !== 'string' || !usuario.correo.includes('@')) {
+      return res.status(200).json(genericResponse);
+    }
+
+    if (!isEmailConfigured()) {
+      return res.status(503).json({
+        error: "El servicio de correo no está configurado en el servidor. Contacta al administrador."
+      });
+    }
+
+    const codigo = String(crypto.randomInt(100000, 1000000));
+    const codigoHash = await bcrypt.hash(codigo, 10);
+    const expiraEn = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+
+    const { error: invalidateError } = await supabase
+      .from('codigos_recuperacion')
+      .update({ usado: true })
+      .eq('usuario_id', usuario.id)
+      .eq('usado', false);
+
+    if (invalidateError) {
+      throw invalidateError;
+    }
+
+    const { error: insertError } = await supabase
+      .from('codigos_recuperacion')
+      .insert([
+        {
+          usuario_id: usuario.id,
+          codigo_hash: codigoHash,
+          expira_en: expiraEn,
+          usado: false
+        }
+      ]);
+
+    if (insertError) {
+      throw insertError;
+    }
+
+    await sendPasswordResetEmail({
+      to: usuario.correo,
+      nombre: usuario.nombre,
+      codigo
+    });
+
+    return res.status(200).json(genericResponse);
+  } catch (error) {
+    return safeServerError(res, "Error interno del servidor al procesar la recuperación de contraseña", error);
+  }
+});
+
+// 4. Ruta para restablecer la contraseña usando el código OTP
+app.post('/auth/restablecer-contrasena', authLimiter, async (req, res) => {
+  const { correo, cedula, codigo, nueva_password } = req.body;
+  const hasCorreo = typeof correo === 'string' && correo.trim().length > 0;
+  const hasCedula = typeof cedula === 'string' && cedula.trim().length > 0;
+
+  if (!hasCorreo && !hasCedula) {
+    return res.status(400).json({
+      error: "Debes proporcionar tu correo institucional o tu número de cédula."
+    });
+  }
+
+  const cleanCodigo = String(codigo ?? '').trim();
+  if (!/^\d{6}$/.test(cleanCodigo)) {
+    return res.status(400).json({
+      error: "El código de verificación debe tener exactamente 6 dígitos."
+    });
+  }
+
+  if (typeof nueva_password !== 'string' || nueva_password.trim().length < 6) {
+    return res.status(400).json({
+      error: "La nueva contraseña debe tener al menos 6 caracteres."
+    });
+  }
+
+  try {
+    const { data: usuario, error: userError } = await findUserByCorreoOrCedula({
+      correo,
+      cedula,
+      selectFields: 'id'
+    });
+
+    if (userError) {
+      return safeServerError(res, "Error interno del servidor al consultar el usuario", userError);
+    }
+
+    if (!usuario) {
+      return res.status(400).json({
+        error: "Código inválido o expirado."
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    const { data: resetRow, error: resetError } = await supabase
+      .from('codigos_recuperacion')
+      .select('id, codigo_hash')
+      .eq('usuario_id', usuario.id)
+      .eq('usado', false)
+      .gt('expira_en', nowIso)
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (resetError) {
+      return safeServerError(res, "Error interno del servidor al verificar el código", resetError);
+    }
+
+    if (!resetRow || !(await bcrypt.compare(cleanCodigo, resetRow.codigo_hash))) {
+      return res.status(400).json({
+        error: "Código inválido o expirado."
+      });
+    }
+
+    const hashedPassword = await bcrypt.hash(nueva_password.trim(), 10);
+
+    const { error: updateUserError } = await supabase
+      .from('usuarios')
+      .update({
+        password: hashedPassword,
+        es_primer_ingreso: false
+      })
+      .eq('id', usuario.id);
+
+    if (updateUserError) {
+      throw updateUserError;
+    }
+
+    const { error: markUsedError } = await supabase
+      .from('codigos_recuperacion')
+      .update({ usado: true })
+      .eq('id', resetRow.id);
+
+    if (markUsedError) {
+      throw markUsedError;
+    }
+
+    return res.status(200).json({
+      message: "Contraseña restablecida exitosamente. Ya puedes iniciar sesión."
+    });
+  } catch (error) {
+    return safeServerError(res, "Error interno del servidor al restablecer la contraseña", error);
+  }
+});
+
+// =======================================================
+// RUTAS DE SUBIDA DE ARCHIVOS Y NOTIFICACIONES INTERNAS
+// =======================================================
+
+// 1. Subida real de imágenes a Supabase Storage
+app.post('/uploads/imagen', verifyToken, upload.single('imagen'), async (req, res) => {
+  if (!req.file) {
+    return res.status(400).json({
+      error: "Debes adjuntar una imagen en el campo 'imagen'."
+    });
+  }
+
+  try {
+    const ext = ALLOWED_IMAGE_MIME_TYPES[req.file.mimetype] || 'jpg';
+    const filePath = `${req.user.id}/${Date.now()}-${crypto.randomBytes(6).toString('hex')}.${ext}`;
+
+    const { error: uploadError } = await supabase.storage
+      .from(Config.STORAGE_BUCKET)
+      .upload(filePath, req.file.buffer, {
+        contentType: req.file.mimetype,
+        upsert: false
+      });
+
+    if (uploadError) {
+      throw uploadError;
+    }
+
+    const { data: publicUrlData } = supabase.storage
+      .from(Config.STORAGE_BUCKET)
+      .getPublicUrl(filePath);
+
+    return res.status(201).json({
+      message: "Imagen subida exitosamente",
+      url: publicUrlData?.publicUrl
+    });
+  } catch (error) {
+    return safeServerError(res, "Error interno del servidor al subir la imagen", error);
+  }
+});
+
+// 2. Obtener últimas 30 notificaciones del usuario autenticado + conteo de no leídas
+app.get('/notificaciones', verifyToken, async (req, res) => {
+  try {
+    const [listResult, countResult] = await Promise.all([
+      supabase
+        .from('notificaciones')
+        .select('*')
+        .eq('usuario_id', req.user.id)
+        .order('created_at', { ascending: false })
+        .limit(30),
+      supabase
+        .from('notificaciones')
+        .select('id', { count: 'exact', head: true })
+        .eq('usuario_id', req.user.id)
+        .eq('leida', false)
+    ]);
+
+    if (listResult.error) throw listResult.error;
+    if (countResult.error) throw countResult.error;
+
+    return res.status(200).json({
+      message: "Notificaciones recuperadas exitosamente",
+      data: listResult.data || [],
+      no_leidas: countResult.count || 0
+    });
+  } catch (error) {
+    return safeServerError(res, "Error interno del servidor al obtener las notificaciones", error);
+  }
+});
+
+// 3. Marcar todas las notificaciones del usuario como leídas
+app.patch('/notificaciones/leer-todas', verifyToken, async (req, res) => {
+  try {
+    const { error } = await supabase
+      .from('notificaciones')
+      .update({ leida: true })
+      .eq('usuario_id', req.user.id)
+      .eq('leida', false);
+
+    if (error) {
+      throw error;
+    }
+
+    return res.status(200).json({
+      message: "Todas las notificaciones fueron marcadas como leídas."
+    });
+  } catch (error) {
+    return safeServerError(res, "Error interno del servidor al actualizar las notificaciones", error);
+  }
+});
+
+// 4. Marcar una notificación específica como leída
+app.patch('/notificaciones/:id/leer', verifyToken, async (req, res) => {
+  const { id } = req.params;
+
+  if (!isValidUUID(id)) {
+    return res.status(400).json({
+      error: "El parámetro 'id' debe ser un UUID válido."
+    });
+  }
+
+  try {
+    const { data, error } = await supabase
+      .from('notificaciones')
+      .update({ leida: true })
+      .eq('id', id)
+      .eq('usuario_id', req.user.id)
+      .select()
+      .maybeSingle();
+
+    if (error) {
+      throw error;
+    }
+
+    if (!data) {
+      return res.status(404).json({
+        error: "Notificación no encontrada."
+      });
+    }
+
+    return res.status(200).json({
+      message: "Notificación marcada como leída.",
+      data
+    });
+  } catch (error) {
+    return safeServerError(res, "Error interno del servidor al actualizar la notificación", error);
+  }
+});
+
 // =======================================================
 // MANEJO DE RUTAS INEXISTENTES Y ERRORES GLOBALES
 // =======================================================
@@ -1424,6 +2029,21 @@ app.use((req, res) => {
 });
 
 app.use((err, req, res, _next) => {
+  if (err instanceof multer.MulterError) {
+    if (err.code === 'LIMIT_FILE_SIZE') {
+      return res.status(413).json({
+        error: "La imagen supera el límite máximo permitido de 3 MB."
+      });
+    }
+    return res.status(400).json({
+      error: err.message || "Error al procesar el archivo adjunto."
+    });
+  }
+  if (err?.code === 'INVALID_IMAGE_TYPE') {
+    return res.status(400).json({
+      error: err.message
+    });
+  }
   if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
     return res.status(400).json({
       error: "JSON malformado en el cuerpo de la petición."

@@ -15,7 +15,12 @@ export const Config = {
   SUPABASE_KEY: process.env.SUPABASE_KEY,
   JWT_SECRET: process.env.JWT_SECRET || 'montepiedra-dev-secret-change-in-production',
   JWT_EXPIRES_IN: process.env.JWT_EXPIRES_IN || '8h',
-  CORS_ORIGIN: process.env.CORS_ORIGIN || ''
+  CORS_ORIGIN: process.env.CORS_ORIGIN || '',
+  SMTP_USER: process.env.SMTP_USER || '',
+  SMTP_PASS: process.env.SMTP_PASS || '',
+  SMTP_HOST: process.env.SMTP_HOST || 'smtp.gmail.com',
+  SMTP_PORT: Number(process.env.SMTP_PORT) || 587,
+  STORAGE_BUCKET: process.env.STORAGE_BUCKET || 'sugerencias-fotos'
 };
 
 if (!Config.SUPABASE_URL || !Config.SUPABASE_KEY) {
