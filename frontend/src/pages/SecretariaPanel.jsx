@@ -427,23 +427,22 @@ export default function SecretariaPanel() {
             </div>
           </div>
 
-          <div className="table-responsive-wrapper">
-            <table className="custom-data-table">
+          <div className="table-responsive-wrapper secretaria-table-wrapper">
+            <table className="custom-data-table secretaria-compact-table">
               <thead>
                 <tr>
                   <th>Cédula</th>
-                  <th>Usuario / Nombre</th>
+                  <th>Usuario</th>
                   <th>Rol</th>
-                  <th>Correo Institucional</th>
                   <th>Curso / Grado</th>
-                  <th>Primer Ingreso</th>
+                  <th>Ingreso</th>
                   <th style={{ textAlign: 'center' }}>Acción</th>
                 </tr>
               </thead>
               <tbody>
                 {filteredProfiles.length === 0 ? (
                   <tr>
-                    <td colSpan="7" style={{ textAlign: 'center', padding: '2rem' }}>
+                    <td colSpan="6" style={{ textAlign: 'center', padding: '2rem' }}>
                       No se encontraron usuarios que coincidan con los filtros seleccionados.
                     </td>
                   </tr>
@@ -454,9 +453,12 @@ export default function SecretariaPanel() {
                         <strong className="code-badge">{p.cedula}</strong>
                       </td>
                       <td>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', minWidth: 0 }}>
                           <img src={p.avatar} alt="Avatar" className="table-avatar-thumb" />
-                          <span>{p.nombre}</span>
+                          <div style={{ minWidth: 0 }}>
+                            <div className="table-user-name" title={p.nombre}>{p.nombre}</div>
+                            <div className="table-user-email" title={p.correo}>{p.correo}</div>
+                          </div>
                         </div>
                       </td>
                       <td>
@@ -464,7 +466,6 @@ export default function SecretariaPanel() {
                           {formatRole(p.rol)}
                         </span>
                       </td>
-                      <td>{p.correo}</td>
                       <td>{p.curso || 'N/A'}</td>
                       <td>
                         {p.isFirstLogin ? (
@@ -511,7 +512,7 @@ export default function SecretariaPanel() {
       {activeTab === 'registro' && (
         <div className="secretaria-content-card animate-fadeIn" style={{ maxWidth: '700px', margin: '0 auto' }}>
           <h2 className="section-card-title" style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-            <UserPlus size={22} /> Alta Individual de Estudiante / Personal
+            <UserPlus size={22} /> Registro Individual de Usuario
           </h2>
           <p className="section-card-subtitle">
             Ingresa los datos para autorizar el acceso de un nuevo integrante de la comunidad Montepiedra.
@@ -656,7 +657,7 @@ export default function SecretariaPanel() {
             </label>
           </div>
 
-          {/* Botones de acción reorganizados (Eliminado botón demo, integrado extraer/exportar nómina activa) */}
+          {/* Botones de acción reorganizados */}
           <div style={{ display: 'flex', justifyContent: 'center', gap: '1rem', flexWrap: 'wrap', marginTop: '1.5rem' }}>
             <button 
               type="button" 
@@ -666,17 +667,6 @@ export default function SecretariaPanel() {
             >
               <FileSpreadsheet size={16} />
               <span>Descargar Plantilla / Formato CSV</span>
-            </button>
-
-            <button 
-              type="button" 
-              className="btn btn-secondary"
-              onClick={exportUsersCSV}
-              style={{ fontSize: '0.9rem', display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}
-              title="Descargar nómina actual completa en formato CSV"
-            >
-              <Download size={16} />
-              <span>Extraer / Exportar Nómina Activa (CSV)</span>
             </button>
           </div>
 

@@ -175,6 +175,7 @@ export default function SuggestionForm() {
       }
     } finally {
       setLoading(false);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
     }
   };
 
@@ -213,7 +214,7 @@ export default function SuggestionForm() {
               )}
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.2rem' }}>
-              {errorStatus === 429 && <strong>Límite de participación alcanzado (429)</strong>}
+              {errorStatus === 429 && <strong>Límite de participación alcanzado</strong>}
               {errorStatus === 400 && <strong>Moderación de contenido institucional</strong>}
               <span>{errorMessage}</span>
             </div>
@@ -294,7 +295,7 @@ export default function SuggestionForm() {
                   }}
                 >
                   {uploadingImage ? <Loader2 size={18} /> : <Upload size={18} />}
-                  {uploadingImage ? 'Subiendo imagen...' : 'Seleccionar foto (PC o teléfono)'}
+                  {uploadingImage ? 'Subiendo imagen...' : 'Seleccionar foto'}
                 </label>
                 <span className="form-help" style={{ margin: 0 }}>
                   JPG, PNG o WEBP · Máximo 3 MB

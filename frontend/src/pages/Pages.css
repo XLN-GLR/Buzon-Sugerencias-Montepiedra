@@ -162,6 +162,8 @@
   font-weight: 600;
   padding: 0.25rem 0.5rem;
   border-radius: var(--radius-sm);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
 }
 
 .status-respondido { background-color: var(--color-success-bg); color: var(--color-success); }
@@ -2163,7 +2165,13 @@ select option,
   border-top: 1px solid var(--color-border);
   display: flex;
   flex-direction: column;
+  align-items: flex-start;
   gap: 0.5rem;
+}
+
+.split-voting-bar .vote-buttons-group {
+  width: fit-content;
+  display: inline-flex;
 }
 
 .split-voting-bar span {
@@ -2374,8 +2382,8 @@ select option,
   justify-content: center;
   align-items: center;
   width: 100%;
-  height: calc(100vh - 170px);
-  max-height: calc(100vh - 170px);
+  min-height: calc(100vh - 150px);
+  max-height: calc(100vh - 140px);
   overflow: hidden;
   box-sizing: border-box;
   padding: 0 0.5rem;
@@ -2407,11 +2415,11 @@ select option,
   background-color: var(--color-card-bg);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-xl);
-  padding: 1.25rem 1.75rem;
+  padding: 1rem 1.5rem;
   box-shadow: var(--shadow-md);
   width: 100%;
   max-width: 820px;
-  max-height: calc(100vh - 240px);
+  max-height: calc(100vh - 210px);
   display: flex;
   flex-direction: column;
   gap: 1rem;
@@ -3004,4 +3012,39 @@ select option,
 :root[data-theme="dark"] .btn-upload-edit:hover:not(:disabled) {
   border-color: #34D399;
   color: #34D399;
+}
+
+
+/* Compactación de Tabla de Nómina Activa (sin scroll horizontal) */
+.secretaria-table-wrapper {
+  overflow-x: auto;
+}
+
+.secretaria-compact-table {
+  width: 100%;
+  table-layout: auto;
+}
+
+.secretaria-compact-table th,
+.secretaria-compact-table td {
+  padding: 0.65rem 0.6rem;
+  font-size: 0.84rem;
+}
+
+.table-user-name {
+  font-weight: 600;
+  color: var(--color-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 220px;
+}
+
+.table-user-email {
+  font-size: 0.75rem;
+  color: var(--color-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 220px;
 }

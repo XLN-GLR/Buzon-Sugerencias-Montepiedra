@@ -381,3 +381,35 @@ En el modal de moderación institucional (`Dashboard.jsx`), se integró el módu
 
 ### Cambios en Base de Datos sugeridos
 - [x] Ejecutar `DELETE FROM comentarios_sugerencias WHERE id = $comentarioId AND sugerencia_id = $id` o cascada referencial correspondiente en Supabase/PostgreSQL.
+
+
+---
+
+## [2026-12-10] Sincronización en Vivo de Perfil de Usuario (`/auth/me`)
+**Estado:** 🟡 Pendiente
+
+### Contexto de UI
+En `AuthContext.jsx` y `Profile.jsx` (`/perfil`), al iniciar la aplicación con un JWT activo o abrir la pantalla de perfil, el frontend consulta los datos actualizados del usuario autenticado para reflejar inmediatamente cambios realizados por Secretaría (como `curso`, `nombre`, `rol` o `foto_url`) sin requerir cerrar sesión.
+
+### Endpoints solicitados
+- [ ] `GET /auth/me`
+  - **Params / Query:** Ninguno (identifica al usuario mediante el token JWT en `req.user.id`).
+  - **Headers:** `Authorization: Bearer <token>`
+  - **Response esperada (Éxito HTTP 200):**
+    ```json
+    {
+      "usuario": {
+        "id": "60685e1f-3d41-42c2-b9a6-d71739856b22",
+        "cedula": "0950130260",
+        "nombre": "Daniel Mendoza Morales",
+        "correo": "daniel.mendoza@alumno.montepiedra.edu.ec",
+        "rol": "alumno",
+        "curso": "3ro de Bachillerato",
+        "foto_url": "https://api.dicebear.com/7.x/fun-emoji/svg?seed=Daniel",
+        "es_primer_ingreso": false
+      }
+    }
+    ```
+
+### Cambios en Base de Datos sugeridos
+- [ ] Asegurar que la consulta a `usuarios` incluya la columna `curso` (si existe en el esquema) para retornarla tanto en `POST /auth/login` como en `GET /auth/me`.

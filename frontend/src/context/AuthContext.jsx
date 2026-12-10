@@ -35,6 +35,27 @@ export function AuthProvider({ children }) {
     }
   });
 
+  const refreshUser = useCallback(async () => {
+    const token = localStorage.getItem('token');
+    if (!token) return null;
+    try {
+      const fresh = await api.getCurrentUser();
+      if (fresh) {
+        const mapped = mapBackendUser(fresh);
+        setUser(mapped);
+        localStorage.setItem('user', JSON.stringify(mapped));
+        return mapped;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshUser();
+  }, [refreshUser]);
+
   // Cargar nómina solo cuando un usuario autorizado (secretaría/admin) está autenticado con JWT
   const refreshProfiles = useCallback(async () => {
     const token = localStorage.getItem('token');
@@ -332,6 +353,7 @@ export function AuthProvider({ children }) {
     <AuthContext.Provider value={{
       user,
       profiles,
+      refreshUser,
       refreshProfiles,
       validateCedula,
       setupPassword,

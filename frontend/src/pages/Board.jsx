@@ -121,47 +121,72 @@ export default function Board() {
     setCurrentPage(1);
   }, [searchTerm, filterCategory, filterStatus, sortBy, activeTab]);
 
-  // Manejo de votación con Toggle
+  // Manejo de votación con Toggle y Actualización Optimista (Optimistic UI)
   const handleVote = async (id, voteType, e) => {
     if (e) e.stopPropagation();
     if (!user) return;
 
-    setVotingId(id);
+    const targetSug = suggestions.find(s => s.id === id) || (activeCommentsSug?.id === id ? activeCommentsSug : null);
+    if (!targetSug) return;
+
     const userId = user.usuario_id || user.cedula || 'usr-default';
+    const prevVote = targetSug.user_vote || api.getUserVote(id, userId);
+    const prevLikes = targetSug.likes !== undefined ? targetSug.likes : (targetSug.votos || 0);
+    const prevDislikes = targetSug.dislikes || 0;
+
+    let optLikes = prevLikes;
+    let optDislikes = prevDislikes;
+    let optVote = voteType;
+
+    if (prevVote === voteType) {
+      optVote = null;
+      if (voteType === 'like') optLikes = Math.max(0, prevLikes - 1);
+      if (voteType === 'dislike') optDislikes = Math.max(0, prevDislikes - 1);
+    } else if (!prevVote) {
+      if (voteType === 'like') optLikes = prevLikes + 1;
+      if (voteType === 'dislike') optDislikes = prevDislikes + 1;
+    } else if (prevVote === 'dislike' && voteType === 'like') {
+      optLikes = prevLikes + 1;
+      optDislikes = Math.max(0, prevDislikes - 1);
+    } else if (prevVote === 'like' && voteType === 'dislike') {
+      optLikes = Math.max(0, prevLikes - 1);
+      optDislikes = prevDislikes + 1;
+    }
+
+    const previousSuggestions = suggestions;
+    const previousActiveSug = activeCommentsSug;
+
+    // Aplicar cambio optimista de inmediato
+    setSuggestions(prev =>
+      prev.map(s => (s.id === id ? { ...s, votos: optLikes, likes: optLikes, dislikes: optDislikes, user_vote: optVote } : s))
+    );
+    if (activeCommentsSug && activeCommentsSug.id === id) {
+      setActiveCommentsSug(prev => ({ ...prev, votos: optLikes, likes: optLikes, dislikes: optDislikes, user_vote: optVote }));
+    }
+
+    setVotingId(id);
 
     try {
       const result = await api.voteSuggestion(id, voteType, userId, user.rol);
 
       if (result.success) {
-        const newLikes = result.likes !== undefined ? result.likes : (result.votos !== undefined ? result.votos : 0);
-        const newDislikes = result.dislikes !== undefined ? result.dislikes : 0;
+        const newLikes = result.likes !== undefined ? result.likes : (result.votos !== undefined ? result.votos : optLikes);
+        const newDislikes = result.dislikes !== undefined ? result.dislikes : optDislikes;
 
         setSuggestions(prev =>
-          prev.map(s => {
-            if (s.id === id) {
-              return {
-                ...s,
-                votos: newLikes,
-                likes: newLikes,
-                dislikes: newDislikes,
-                user_vote: result.currentVote
-              };
-            }
-            return s;
-          })
+          prev.map(s => (s.id === id ? { ...s, votos: newLikes, likes: newLikes, dislikes: newDislikes, user_vote: result.currentVote } : s))
         );
 
         if (activeCommentsSug && activeCommentsSug.id === id) {
-          setActiveCommentsSug(prev => ({
-            ...prev,
-            votos: newLikes,
-            likes: newLikes,
-            dislikes: newDislikes,
-            user_vote: result.currentVote
-          }));
+          setActiveCommentsSug(prev => ({ ...prev, votos: newLikes, likes: newLikes, dislikes: newDislikes, user_vote: result.currentVote }));
         }
       }
     } catch (err) {
+      // Revertir si falla la petición
+      setSuggestions(previousSuggestions);
+      if (previousActiveSug && previousActiveSug.id === id) {
+        setActiveCommentsSug(previousActiveSug);
+      }
       setErrorMessage(err.message || 'No se pudo registrar tu voto. Intenta nuevamente.');
     } finally {
       setVotingId(null);
@@ -999,7 +1024,7 @@ export default function Board() {
                         {commentErrorStatus === 429 ? <Clock size={16} /> : commentErrorStatus === 400 ? <AlertOctagon size={16} /> : <AlertTriangle size={16} />}
                       </span>
                       <div style={{ display: 'flex', flexDirection: 'column' }}>
-                        {commentErrorStatus === 429 && <strong>Límite horario alcanzado (429)</strong>}
+                        {commentErrorStatus === 429 && <strong>Límite horario alcanzado</strong>}
                         {commentErrorStatus === 400 && <strong>Moderación de comentario</strong>}
                         <span>{commentError}</span>
                       </div>

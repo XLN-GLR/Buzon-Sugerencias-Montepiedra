@@ -6,7 +6,6 @@ import {
   Mail, 
   CreditCard, 
   GraduationCap, 
-  Key, 
   Info,
   ShieldCheck,
   FileText,
@@ -15,7 +14,7 @@ import {
 import './Pages.css';
 
 export default function Profile() {
-  const { user } = useAuth();
+  const { user, refreshUser } = useAuth();
   const [suggestionsCount, setSuggestionsCount] = useState(0);
 
   // Map roles to Spanish friendly tags
@@ -30,19 +29,18 @@ export default function Profile() {
     }
   };
 
+  // Sincronizar datos en vivo del perfil al abrir /perfil
+  useEffect(() => {
+    refreshUser();
+  }, [refreshUser]);
+
   // Cálculo dinámico de datos históricos del usuario activo desde el backend
   useEffect(() => {
-    if (!user) return;
+    if (!user || user.rol !== 'alumno') return;
     const fetchUserStats = async () => {
       try {
-        const userId = user.usuario_id || user.cedula;
-        const res = await api.getSuggestions(user.rol, userId);
-        const list = res.data || [];
-        const count = list.filter(s => 
-          String(s.usuario_id) === String(user.usuario_id) || 
-          String(s.usuario_id) === String(user.cedula)
-        ).length;
-        setSuggestionsCount(count);
+        const res = await api.getMySuggestions();
+        setSuggestionsCount((res.data || []).length);
       } catch {
         setSuggestionsCount(0);
       }
@@ -55,7 +53,7 @@ export default function Profile() {
     try {
       const votesMap = JSON.parse(localStorage.getItem('montepiedra_user_votes') || '{}');
       const userVotes = votesMap[user.usuario_id || user.cedula] || {};
-      return Object.keys(userVotes).length;
+      return Object.values(userVotes).filter(Boolean).length;
     } catch {
       return 0;
     }
@@ -134,26 +132,18 @@ export default function Profile() {
               </span>
             </div>
 
-            <div className="profile-meta-card">
-              <div className="profile-meta-header">
-                <Key size={15} className="profile-meta-icon" />
-                <span className="profile-meta-label">ID de Sesión (UUID)</span>
-              </div>
-              <code className="profile-meta-uuid" title={user.usuario_id}>
-                {user.usuario_id || 'ID Activo'}
-              </code>
-            </div>
-
             {/* Métricas y Datos Históricos del Usuario */}
-            <div className="profile-meta-card">
-              <div className="profile-meta-header">
-                <FileText size={15} className="profile-meta-icon" />
-                <span className="profile-meta-label">Propuestas Presentadas</span>
+            {user.rol === 'alumno' && (
+              <div className="profile-meta-card">
+                <div className="profile-meta-header">
+                  <FileText size={15} className="profile-meta-icon" />
+                  <span className="profile-meta-label">Propuestas Presentadas</span>
+                </div>
+                <span className="profile-meta-val" title={`${userStats.suggestionsCount} sugerencias enviadas`}>
+                  {userStats.suggestionsCount} registradas
+                </span>
               </div>
-              <span className="profile-meta-val" title={`${userStats.suggestionsCount} sugerencias enviadas`}>
-                {userStats.suggestionsCount} registradas
-              </span>
-            </div>
+            )}
 
             <div className="profile-meta-card">
               <div className="profile-meta-header">

@@ -97,6 +97,14 @@
   transform: scale(1.05);
 }
 
+.notificationButton svg {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  stroke: currentColor;
+  display: block;
+}
+
 :global(:root[data-theme="dark"]) .notificationButton {
   background-color: #27272A;
   border-color: #3F3F46;

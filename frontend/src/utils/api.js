@@ -81,6 +81,22 @@ export const api = {
     return { status: response.status, ok: response.ok, data };
   },
 
+  async getCurrentUser() {
+    const token = localStorage.getItem('token');
+    if (!token) return null;
+
+    const response = await authFetch(`${API_BASE_URL}/auth/me`, {
+      method: 'GET'
+    });
+
+    if (response.status === 404 || !response.ok) {
+      return null;
+    }
+
+    const result = await response.json().catch(() => ({}));
+    return result.usuario || result.data || null;
+  },
+
   async forgotPassword({ correo, cedula }) {
     const response = await fetch(`${API_BASE_URL}/auth/olvide-contrasena`, {
       method: 'POST',
@@ -127,19 +143,21 @@ export const api = {
     });
 
     if (!response.ok) {
-      throw new Error(`Error en servidor: ${response.status}`);
+      throw new Error('No se pudieron cargar las sugerencias del servidor.');
     }
 
     const result = await response.json();
 
     if (result.data) {
-      // Si la API devuelve user_vote para el usuario actual, actualizar la caché de votos de usuario
+      // Si la API devuelve user_vote para el usuario actual, actualizar la caché de votos de usuario solo con votos reales
       if (userId && Array.isArray(result.data)) {
         const userVotes = JSON.parse(localStorage.getItem('montepiedra_user_votes') || '{}');
         const userMap = userVotes[userId] || {};
         result.data.forEach(item => {
-          if (item.user_vote !== undefined) {
+          if (item.user_vote) {
             userMap[item.id] = item.user_vote;
+          } else if (item.user_vote === null) {
+            delete userMap[item.id];
           }
         });
         userVotes[userId] = userMap;
@@ -181,7 +199,7 @@ export const api = {
 
     if (!response.ok) {
       const errorBody = await response.json().catch(() => ({}));
-      const err = new Error(errorBody.error || `Error ${response.status}`);
+      const err = new Error(errorBody.error || 'No se pudo enviar la sugerencia. Intenta nuevamente.');
       err.status = response.status;
       err.response = { status: response.status, data: errorBody };
       throw err;
@@ -208,7 +226,7 @@ export const api = {
 
     if (!response.ok) {
       const errData = await response.json().catch(() => ({}));
-      throw new Error(errData.error || `Error ${response.status} al registrar voto`);
+      throw new Error(errData.error || 'No se pudo registrar tu voto. Intenta nuevamente.');
     }
 
     const backendResult = await response.json();
@@ -422,7 +440,7 @@ export const api = {
       headers: { 'x-user-role': headerRole }
     });
     if (!response.ok) {
-      throw new Error(`Error ${response.status}`);
+      throw new Error('No se pudieron cargar los comentarios del servidor.');
     }
     const data = await response.json();
     const commentList = data.comentarios || data.data || [];
@@ -444,7 +462,7 @@ export const api = {
 
     const resData = await response.json().catch(() => ({}));
     if (!response.ok) {
-      const err = new Error(resData.error || `Error ${response.status}`);
+      const err = new Error(resData.error || 'No se pudo publicar el comentario.');
       err.status = response.status;
       err.response = { status: response.status, data: resData };
       throw err;
@@ -471,7 +489,7 @@ export const api = {
 
     if (!response.ok) {
       const resData = await response.json().catch(() => ({}));
-      throw new Error(resData.error || `Error ${response.status} al eliminar comentario`);
+      throw new Error(resData.error || 'No se pudo eliminar el comentario.');
     }
 
     return { success: true, commentId, backendDeleted: true };
@@ -489,7 +507,7 @@ export const api = {
 
     const resData = await response.json().catch(() => ({}));
     if (!response.ok) {
-      const err = new Error(resData.error || `Error ${response.status} al subir la imagen`);
+      const err = new Error(resData.error || 'No se pudo subir la imagen.');
       err.status = response.status;
       err.response = { status: response.status, data: resData };
       throw err;
@@ -506,7 +524,7 @@ export const api = {
 
     const resData = await response.json().catch(() => ({}));
     if (!response.ok) {
-      throw new Error(resData.error || `Error ${response.status} al obtener tus sugerencias`);
+      throw new Error(resData.error || 'No se pudieron obtener tus sugerencias.');
     }
 
     return { data: resData.data || [], source: 'backend' };
@@ -529,7 +547,7 @@ export const api = {
 
     const resData = await response.json().catch(() => ({}));
     if (!response.ok) {
-      const err = new Error(resData.error || `Error ${response.status} al actualizar la sugerencia`);
+      const err = new Error(resData.error || 'No se pudo actualizar la sugerencia.');
       err.status = response.status;
       err.response = { status: response.status, data: resData };
       throw err;
@@ -546,7 +564,7 @@ export const api = {
 
     const resData = await response.json().catch(() => ({}));
     if (!response.ok) {
-      throw new Error(resData.error || `Error ${response.status} al obtener notificaciones`);
+      throw new Error(resData.error || 'No se pudieron obtener las notificaciones.');
     }
 
     return { data: resData.data || [], no_leidas: resData.no_leidas || 0 };
