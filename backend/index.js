@@ -577,11 +577,22 @@ app.post('/sugerencias/:id/votar', verifyToken, async (req, res) => {
   }
 
   try {
-    const { data: sugerencia, error: fetchSugerenciaError } = await supabase
-      .from('sugerencias')
-      .select('id')
-      .eq('id', id)
-      .maybeSingle();
+    const [
+      { data: sugerencia, error: fetchSugerenciaError },
+      { data: votoExistente, error: fetchVotoError }
+    ] = await Promise.all([
+      supabase
+        .from('sugerencias')
+        .select('id')
+        .eq('id', id)
+        .maybeSingle(),
+      supabase
+        .from('votos_sugerencias')
+        .select('id, tipo_voto')
+        .eq('sugerencia_id', id)
+        .eq('usuario_id', userIdClean)
+        .maybeSingle()
+    ]);
 
     if (fetchSugerenciaError) {
       return safeServerError(res, "Error interno del servidor al consultar la sugerencia", fetchSugerenciaError);
@@ -592,13 +603,6 @@ app.post('/sugerencias/:id/votar', verifyToken, async (req, res) => {
         error: "La sugerencia especificada no existe."
       });
     }
-
-    const { data: votoExistente, error: fetchVotoError } = await supabase
-      .from('votos_sugerencias')
-      .select('id, tipo_voto')
-      .eq('sugerencia_id', id)
-      .eq('usuario_id', userIdClean)
-      .maybeSingle();
 
     if (fetchVotoError) {
       return safeServerError(res, "Error interno del servidor al verificar el voto", fetchVotoError);
@@ -1712,7 +1716,7 @@ app.post('/auth/primer-ingreso', authLimiter, async (req, res) => {
         es_primer_ingreso: false
       })
       .eq('id', usuario.id)
-      .select('id, cedula, nombre, correo, rol, foto_url, es_primer_ingreso, created_at')
+      .select('id, cedula, nombre, correo, rol, curso, foto_url, es_primer_ingreso, created_at')
       .single();
 
     if (updateError) {
@@ -1728,6 +1732,41 @@ app.post('/auth/primer-ingreso', authLimiter, async (req, res) => {
     });
   } catch (error) {
     return safeServerError(res, "Error interno del servidor al procesar el primer ingreso", error);
+  }
+});
+
+// 2.1 Ruta para obtener el perfil actualizado del usuario autenticado
+app.get('/auth/me', verifyToken, async (req, res) => {
+  try {
+    const { data: usuario, error: fetchError } = await supabase
+      .from('usuarios')
+      .select('id, cedula, nombre, correo, rol, curso, foto_url, es_primer_ingreso')
+      .eq('id', req.user.id)
+      .maybeSingle();
+
+    if (fetchError) {
+      return safeServerError(res, "Error interno del servidor al consultar el perfil", fetchError);
+    }
+
+    if (!usuario) {
+      return res.status(404).json({
+        error: "Usuario no encontrado."
+      });
+    }
+
+    return res.status(200).json({
+      usuario: {
+        id: usuario.id,
+        cedula: usuario.cedula,
+        nombre: usuario.nombre,
+        correo: usuario.correo,
+        rol: normalizeRole(usuario.rol),
+        curso: usuario.curso || null,
+        foto_url: usuario.foto_url
+      }
+    });
+  } catch (error) {
+    return safeServerError(res, "Error interno del servidor al obtener el perfil", error);
   }
 });
 
