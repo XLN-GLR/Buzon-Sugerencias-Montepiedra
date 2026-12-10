@@ -1,12 +1,42 @@
 // frontend/src/utils/api.js
 // Cliente HTTP conectado directamente al Backend API (Supabase) sin modo offline
 
-const API_BASE_URL = 'http://127.0.0.1:8080';
+const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8080';
 
-// Limpieza de residuos de modo offline para evitar desincronización
+// Limpieza de residuos de modo offline/nómina local para evitar desincronización
 try {
   localStorage.removeItem('montepiedra_sugerencias');
-} catch {}
+  localStorage.removeItem('montepiedra_user_profiles');
+} catch {
+  // Ignorar errores de almacenamiento
+}
+
+// Helper centralizado para enviar JWT en todas las peticiones y manejar 401
+async function authFetch(url, options = {}) {
+  const token = localStorage.getItem('token');
+  const headers = {
+    ...(options.headers || {})
+  };
+
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+
+  const response = await fetch(url, {
+    ...options,
+    headers
+  });
+
+  if (response.status === 401 && !url.includes('/auth/')) {
+    localStorage.removeItem('token');
+    localStorage.removeItem('user');
+    if (window.location.pathname !== '/login') {
+      window.location.href = '/login';
+    }
+  }
+
+  return response;
+}
 
 // Mapeador de roles compatibles con backend
 export function normalizeRoleForHeader(role) {
@@ -14,12 +44,73 @@ export function normalizeRoleForHeader(role) {
   const lower = role.toLowerCase();
   if (lower === 'administrador' || lower === 'admin') return 'admin';
   if (lower === 'profesor' || lower === 'docente') return 'profesor';
-  if (lower === 'mantenimiento') return 'mantenimiento';
   if (lower === 'secretaria' || lower === 'secretaría') return 'secretaria';
   return 'alumno';
 }
 
 export const api = {
+  // 0. Autenticación real contra el backend con JWT
+  async login(cedula, password) {
+    const body = { cedula: cedula.trim() };
+    if (password !== undefined && password !== null && password !== '') {
+      body.password = password;
+    }
+
+    const response = await fetch(`${API_BASE_URL}/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+
+    const data = await response.json().catch(() => ({}));
+    return { status: response.status, ok: response.ok, data };
+  },
+
+  async setupFirstLoginPassword({ cedula, nueva_password, conservar_cedula }) {
+    const response = await fetch(`${API_BASE_URL}/auth/primer-ingreso`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        cedula: cedula.trim(),
+        nueva_password,
+        conservar_cedula: Boolean(conservar_cedula)
+      })
+    });
+
+    const data = await response.json().catch(() => ({}));
+    return { status: response.status, ok: response.ok, data };
+  },
+
+  async forgotPassword({ correo, cedula }) {
+    const response = await fetch(`${API_BASE_URL}/auth/olvide-contrasena`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        correo: correo ? correo.trim() : undefined,
+        cedula: cedula ? cedula.trim() : undefined
+      })
+    });
+
+    const data = await response.json().catch(() => ({}));
+    return { status: response.status, ok: response.ok, data };
+  },
+
+  async resetPassword({ correo, cedula, codigo, nueva_password }) {
+    const response = await fetch(`${API_BASE_URL}/auth/restablecer-contrasena`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        correo: correo ? correo.trim() : undefined,
+        cedula: cedula ? cedula.trim() : undefined,
+        codigo: String(codigo ?? '').trim(),
+        nueva_password
+      })
+    });
+
+    const data = await response.json().catch(() => ({}));
+    return { status: response.status, ok: response.ok, data };
+  },
+
   // 1. Obtener todas las sugerencias directamente desde el backend
   async getSuggestions(userRole = 'alumno', userId = null) {
     const headerRole = normalizeRoleForHeader(userRole);
@@ -30,7 +121,7 @@ export const api = {
       headers['x-user-id'] = String(userId);
     }
 
-    const response = await fetch(`${API_BASE_URL}/sugerencias`, {
+    const response = await authFetch(`${API_BASE_URL}/sugerencias`, {
       method: 'GET',
       headers
     });
@@ -61,7 +152,7 @@ export const api = {
   },
 
   // 2. Crear una nueva sugerencia con envío de header 'x-user-role' directamente al backend
-  async createSuggestion({ titulo, descripcion, categoria, usuario_id, es_anonimo = true, foto_url = null, userRole = 'alumno', authorProfile = null }) {
+  async createSuggestion({ titulo, descripcion, categoria, usuario_id, es_anonimo = true, foto_url = null, userRole = 'alumno' }) {
     const headerRole = normalizeRoleForHeader(userRole);
     const headers = {
       'Content-Type': 'application/json',
@@ -82,7 +173,7 @@ export const api = {
       foto_url: foto_url || null
     };
 
-    const response = await fetch(`${API_BASE_URL}/sugerencias`, {
+    const response = await authFetch(`${API_BASE_URL}/sugerencias`, {
       method: 'POST',
       headers,
       body: JSON.stringify(payload)
@@ -102,32 +193,29 @@ export const api = {
 
   // 3. Sistema de Votación (Like / Dislike con toggle de desmarcado)
   async voteSuggestion(id, voteType = 'like', userId = 'usr-default', userRole = 'alumno') {
-    const userVotes = JSON.parse(localStorage.getItem('montepiedra_user_votes') || '{}');
-    const userMap = userVotes[userId] || {};
-    const previousVote = userMap[id]; // 'like', 'dislike', or null/undefined
+    const response = await authFetch(`${API_BASE_URL}/sugerencias/${id}/votar`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-user-role': normalizeRoleForHeader(userRole),
+        'x-user-id': String(userId)
+      },
+      body: JSON.stringify({
+        usuario_id: String(userId),
+        tipo_voto: voteType
+      })
+    });
 
-    // Si el usuario vuelve a presionar la opción elegida previamente -> TOGGLE OFF (quitar voto)
-    const isTogglingOff = previousVote === voteType;
-    const nextVote = isTogglingOff ? null : voteType;
-
-    let likeDelta = 0;
-    let dislikeDelta = 0;
-
-    if (isTogglingOff) {
-      if (previousVote === 'like') likeDelta = -1;
-      if (previousVote === 'dislike') dislikeDelta = -1;
-    } else if (!previousVote) {
-      if (voteType === 'like') likeDelta = 1;
-      if (voteType === 'dislike') dislikeDelta = 1;
-    } else if (previousVote === 'dislike' && voteType === 'like') {
-      likeDelta = 1;
-      dislikeDelta = -1;
-    } else if (previousVote === 'like' && voteType === 'dislike') {
-      likeDelta = -1;
-      dislikeDelta = 1;
+    if (!response.ok) {
+      const errData = await response.json().catch(() => ({}));
+      throw new Error(errData.error || `Error ${response.status} al registrar voto`);
     }
 
-    // Registrar o remover voto localmente
+    const backendResult = await response.json();
+
+    const userVotes = JSON.parse(localStorage.getItem('montepiedra_user_votes') || '{}');
+    const userMap = userVotes[userId] || {};
+    const nextVote = backendResult.currentVote !== undefined ? backendResult.currentVote : null;
     if (nextVote) {
       userMap[id] = nextVote;
     } else {
@@ -136,38 +224,13 @@ export const api = {
     userVotes[userId] = userMap;
     localStorage.setItem('montepiedra_user_votes', JSON.stringify(userVotes));
 
-    let backendResult = null;
-    try {
-      const response = await fetch(`${API_BASE_URL}/sugerencias/${id}/votar`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-user-role': normalizeRoleForHeader(userRole),
-          'x-user-id': String(userId)
-        },
-        body: JSON.stringify({
-          usuario_id: String(userId),
-          tipo_voto: voteType
-        })
-      });
-
-      if (response.ok) {
-        backendResult = await response.json();
-      }
-    } catch (e) {
-      console.info('Voto sincronizado localmente:', e.message);
-    }
-
-    const finalLikes = backendResult?.likes !== undefined ? backendResult.likes : 0;
-    const finalDislikes = backendResult?.dislikes !== undefined ? backendResult.dislikes : 0;
-
     return {
       success: true,
       id,
-      likes: finalLikes,
-      dislikes: finalDislikes,
-      votos: finalLikes,
-      currentVote: backendResult?.currentVote !== undefined ? backendResult.currentVote : nextVote
+      likes: backendResult.likes !== undefined ? backendResult.likes : (backendResult.votos ?? 0),
+      dislikes: backendResult.dislikes ?? 0,
+      votos: backendResult.likes !== undefined ? backendResult.likes : (backendResult.votos ?? 0),
+      currentVote: nextVote
     };
   },
 
@@ -186,7 +249,7 @@ export const api = {
       respuesta_moderador
     };
 
-    const response = await fetch(`${API_BASE_URL}/sugerencias/${id}/moderacion`, {
+    const response = await authFetch(`${API_BASE_URL}/sugerencias/${id}/moderacion`, {
       method: 'PATCH',
       headers: {
         'Content-Type': 'application/json',
@@ -207,7 +270,7 @@ export const api = {
   // 5. Eliminar sugerencia directamente en backend
   async deleteSuggestion(id, userRole = 'admin') {
     const headerRole = normalizeRoleForHeader(userRole);
-    const response = await fetch(`${API_BASE_URL}/sugerencias/${id}`, {
+    const response = await authFetch(`${API_BASE_URL}/sugerencias/${id}`, {
       method: 'DELETE',
       headers: {
         'x-user-role': headerRole
@@ -225,22 +288,18 @@ export const api = {
   // --- MÓDULO 3: GESTIÓN DE USUARIOS Y NÓMINAS EN SUPABASE ---
   async getUsers(userRole = 'secretaria') {
     const headerRole = normalizeRoleForHeader(userRole);
-    try {
-      const response = await fetch(`${API_BASE_URL}/usuarios`, {
-        method: 'GET',
-        headers: {
-          'x-user-role': headerRole
-        }
-      });
-      if (!response.ok) {
-        throw new Error(`Error ${response.status}`);
+    const response = await authFetch(`${API_BASE_URL}/usuarios`, {
+      method: 'GET',
+      headers: {
+        'x-user-role': headerRole
       }
-      const data = await response.json();
-      return { data, source: 'backend' };
-    } catch (error) {
-      console.warn('Error al consultar usuarios en backend:', error.message);
-      throw error;
+    });
+    if (!response.ok) {
+      const errData = await response.json().catch(() => ({}));
+      throw new Error(errData.error || `Error ${response.status}`);
     }
+    const data = await response.json();
+    return { data, source: 'backend' };
   },
 
   async createUser(userData, userRole = 'secretaria') {
@@ -253,7 +312,7 @@ export const api = {
       foto_url: userData.avatar || userData.foto_url || null
     };
 
-    const response = await fetch(`${API_BASE_URL}/usuarios`, {
+    const response = await authFetch(`${API_BASE_URL}/usuarios`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -282,7 +341,7 @@ export const api = {
       }))
     };
 
-    const response = await fetch(`${API_BASE_URL}/usuarios/registro-masivo`, {
+    const response = await authFetch(`${API_BASE_URL}/usuarios/registro-masivo`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -301,7 +360,7 @@ export const api = {
 
   async deleteUser(userId, userRole = 'secretaria') {
     const headerRole = normalizeRoleForHeader(userRole);
-    const response = await fetch(`${API_BASE_URL}/usuarios/${userId}`, {
+    const response = await authFetch(`${API_BASE_URL}/usuarios/${userId}`, {
       method: 'DELETE',
       headers: {
         'x-user-role': headerRole
@@ -318,7 +377,7 @@ export const api = {
 
   async updateUserPhoto(userId, photoUrl, userRole = 'secretaria', requesterId = null) {
     const headerRole = normalizeRoleForHeader(userRole);
-    const response = await fetch(`${API_BASE_URL}/usuarios/${userId}/foto`, {
+    const response = await authFetch(`${API_BASE_URL}/usuarios/${userId}/foto`, {
       method: 'PUT',
       headers: {
         'Content-Type': 'application/json',
@@ -338,7 +397,7 @@ export const api = {
 
   async updateUser(userId, userData, userRole = 'secretaria') {
     const headerRole = normalizeRoleForHeader(userRole);
-    const response = await fetch(`${API_BASE_URL}/usuarios/${userId}`, {
+    const response = await authFetch(`${API_BASE_URL}/usuarios/${userId}`, {
       method: 'PUT',
       headers: {
         'Content-Type': 'application/json',
@@ -358,7 +417,7 @@ export const api = {
   // 6. Obtener comentarios de una sugerencia directamente desde backend
   async getComments(sugerenciaId, userRole = 'alumno') {
     const headerRole = normalizeRoleForHeader(userRole);
-    const response = await fetch(`${API_BASE_URL}/sugerencias/${sugerenciaId}/comentarios`, {
+    const response = await authFetch(`${API_BASE_URL}/sugerencias/${sugerenciaId}/comentarios`, {
       method: 'GET',
       headers: { 'x-user-role': headerRole }
     });
@@ -373,7 +432,7 @@ export const api = {
   // 7. Crear comentario en una sugerencia directamente en backend
   async createComment(sugerenciaId, { usuario_id, texto }, userRole = 'alumno') {
     const headerRole = normalizeRoleForHeader(userRole);
-    const response = await fetch(`${API_BASE_URL}/sugerencias/${sugerenciaId}/comentarios`, {
+    const response = await authFetch(`${API_BASE_URL}/sugerencias/${sugerenciaId}/comentarios`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -405,72 +464,118 @@ export const api = {
       headers['x-user-id'] = String(userId);
     }
 
-    let backendDeleted = false;
+    const response = await authFetch(`${API_BASE_URL}/sugerencias/${sugerenciaId}/comentarios/${commentId}`, {
+      method: 'DELETE',
+      headers
+    });
 
-    // 1. Intentar endpoint anidado canónico: DELETE /sugerencias/:id/comentarios/:comentarioId
-    try {
-      const response = await fetch(`${API_BASE_URL}/sugerencias/${sugerenciaId}/comentarios/${commentId}`, {
-        method: 'DELETE',
-        headers
-      });
-
-      if (response.ok) {
-        backendDeleted = true;
-      } else if (response.status === 404) {
-        // 2. Intentar endpoint alternativo plano: DELETE /comentarios/:id
-        const fallbackRes = await fetch(`${API_BASE_URL}/comentarios/${commentId}`, {
-          method: 'DELETE',
-          headers
-        });
-        if (fallbackRes.ok) {
-          backendDeleted = true;
-        } else {
-          console.warn(`Endpoints DELETE para comentario ${commentId} no implementados en backend (404).`);
-        }
-      }
-    } catch (e) {
-      console.warn('Backend desconectado o error de red al intentar DELETE comentario:', e.message);
+    if (!response.ok) {
+      const resData = await response.json().catch(() => ({}));
+      throw new Error(resData.error || `Error ${response.status} al eliminar comentario`);
     }
 
-    // Actualizar caché local de comentarios independientemente para consistencia UI
-    const localComments = JSON.parse(localStorage.getItem(`comments_${sugerenciaId}`) || '[]');
-    const updated = localComments.filter(c => String(c.id) !== String(commentId));
-    localStorage.setItem(`comments_${sugerenciaId}`, JSON.stringify(updated));
-
-    return { success: true, commentId, backendDeleted };
+    return { success: true, commentId, backendDeleted: true };
   },
 
-  // 9. Ocultar / Mostrar comentario (Moderación sin borrado)
-  async toggleHideComment(sugerenciaId, commentId, isHidden, userRole = 'profesor') {
-    const headerRole = normalizeRoleForHeader(userRole);
-    try {
-      await fetch(`${API_BASE_URL}/sugerencias/${sugerenciaId}/comentarios/${commentId}/ocultar`, {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-user-role': headerRole
-        },
-        body: JSON.stringify({ is_hidden: isHidden })
-      });
-    } catch (e) {
-      console.warn('Backend sin endpoint de ocultar comentario, persistiendo localmente:', e.message);
+  // 9. Subida real de imágenes a Supabase Storage
+  async uploadImage(file) {
+    const formData = new FormData();
+    formData.append('imagen', file);
+
+    const response = await authFetch(`${API_BASE_URL}/uploads/imagen`, {
+      method: 'POST',
+      body: formData
+    });
+
+    const resData = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const err = new Error(resData.error || `Error ${response.status} al subir la imagen`);
+      err.status = response.status;
+      err.response = { status: response.status, data: resData };
+      throw err;
     }
 
-    const localComments = JSON.parse(localStorage.getItem(`comments_${sugerenciaId}`) || '[]');
-    const updated = localComments.map(c => c.id === commentId ? { ...c, is_hidden: isHidden } : c);
-    localStorage.setItem(`comments_${sugerenciaId}`, JSON.stringify(updated));
-
-    return { success: true, commentId, is_hidden: isHidden };
+    return { url: resData.url, message: resData.message };
   },
 
-  // 10. Conteo rápido de comentarios para una sugerencia
-  getCommentCount(sugerenciaId) {
-    try {
-      const local = JSON.parse(localStorage.getItem(`comments_${sugerenciaId}`) || '[]');
-      return local.length;
-    } catch {
-      return 0;
+  // 10. Mis Sugerencias (incluye anónimas del propio usuario)
+  async getMySuggestions() {
+    const response = await authFetch(`${API_BASE_URL}/sugerencias/mias`, {
+      method: 'GET'
+    });
+
+    const resData = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(resData.error || `Error ${response.status} al obtener tus sugerencias`);
     }
+
+    return { data: resData.data || [], source: 'backend' };
+  },
+
+  // 11. Editar sugerencia propia mientras esté en estado 'pendiente'
+  async updateSuggestion(id, { titulo, descripcion, categoria, foto_url, es_anonimo }) {
+    const payload = { titulo, descripcion, categoria, foto_url };
+    if (es_anonimo !== undefined) {
+      payload.es_anonimo = Boolean(es_anonimo);
+    }
+
+    const response = await authFetch(`${API_BASE_URL}/sugerencias/${id}`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify(payload)
+    });
+
+    const resData = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const err = new Error(resData.error || `Error ${response.status} al actualizar la sugerencia`);
+      err.status = response.status;
+      err.response = { status: response.status, data: resData };
+      throw err;
+    }
+
+    return { data: resData.data, message: resData.message };
+  },
+
+  // 12. Notificaciones internas del usuario
+  async getNotifications() {
+    const response = await authFetch(`${API_BASE_URL}/notificaciones`, {
+      method: 'GET'
+    });
+
+    const resData = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(resData.error || `Error ${response.status} al obtener notificaciones`);
+    }
+
+    return { data: resData.data || [], no_leidas: resData.no_leidas || 0 };
+  },
+
+  async markNotificationRead(id) {
+    const response = await authFetch(`${API_BASE_URL}/notificaciones/${id}/leer`, {
+      method: 'PATCH'
+    });
+
+    const resData = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(resData.error || `Error ${response.status} al marcar notificación`);
+    }
+
+    return { data: resData.data };
+  },
+
+  async markAllNotificationsRead() {
+    const response = await authFetch(`${API_BASE_URL}/notificaciones/leer-todas`, {
+      method: 'PATCH'
+    });
+
+    const resData = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(resData.error || `Error ${response.status} al marcar notificaciones`);
+    }
+
+    return { message: resData.message };
   }
 };
 
@@ -525,7 +630,6 @@ export function formatRole(role) {
   const r = String(role).trim().toLowerCase();
   if (r === 'admin' || r === 'administrador') return 'Administrador';
   if (r === 'profesor' || r === 'docente') return 'Profesor';
-  if (r === 'mantenimiento') return 'Mantenimiento';
   if (r === 'secretaria' || r === 'secretaría') return 'Secretaria';
   if (r === 'alumno' || r === 'estudiante') return 'Alumno';
   return r.charAt(0).toUpperCase() + r.slice(1);

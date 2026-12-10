@@ -1,210 +1,184 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import PropTypes from 'prop-types';
 import { api } from '../utils/api';
 
 const AuthContext = createContext();
 
-// Cuentas oficiales requeridas con formatos estrictos de correo institucional
-const INITIAL_PROFILES = [
-  {
-    usuario_id: '1190e727-a34a-4e8b-b7ea-310acd516904',
-    cedula: '0950130260',
-    nombre: 'Daniel Mendoza Morales',
-    rol: 'alumno',
-    correo: 'daniel.mendoza@alumno.montepiedra.edu.ec',
-    curso: '2do de Bachillerato',
-    avatar: 'https://api.dicebear.com/7.x/fun-emoji/svg?seed=Daniel',
-    isFirstLogin: false,
-    password: 'alumno'
-  },
-  {
-    usuario_id: 'd30c8b5c-87ec-477e-987d-4d6842c3f611',
-    cedula: '0917240327',
-    nombre: 'Ing. Mauricio Ramos',
-    rol: 'administrador',
-    correo: 'admin@montepiedra.edu.ec',
-    curso: 'N/A',
-    avatar: 'https://api.dicebear.com/7.x/bottts/svg?seed=Mauricio',
-    isFirstLogin: false,
-    password: 'admin'
-  },
-  {
-    usuario_id: 'ae203d0f-9fcf-4143-8260-2f9239504dc7',
-    cedula: '0923456784',
-    nombre: 'Dr. Gabriel Villalba',
-    rol: 'profesor',
-    correo: 'profesor@montepiedra.edu.ec',
-    curso: 'N/A',
-    avatar: 'https://api.dicebear.com/7.x/avataaars/svg?seed=Gabriel',
-    isFirstLogin: false,
-    password: 'profesor'
-  },
-  {
-    usuario_id: '11d933be-d67b-4fe5-93c8-0ba99d1c2070',
-    cedula: '0950764043',
-    nombre: 'Lcda. Elizabeth Ponce',
-    rol: 'secretaria',
-    correo: 'secretaria@montepiedra.edu.ec',
-    curso: 'N/A',
-    avatar: 'https://api.dicebear.com/7.x/avataaars/svg?seed=Patricia',
-    isFirstLogin: false,
-    password: 'secretaria'
-  },
-  {
-    usuario_id: 'b345701f-b00a-47f6-a5fc-ed6e72074bdf',
-    cedula: '0940123458',
-    nombre: 'Isaac Alfredo Izurieta',
-    rol: 'alumno',
-    correo: 'iizurieta@alumno.montepiedra.edu.ec',
-    curso: '10mo de Básica',
-    avatar: 'https://api.dicebear.com/7.x/fun-emoji/svg?seed=Isaac',
-    isFirstLogin: true,
-    password: null
-  }
-];
+function mapBackendUser(u) {
+  if (!u) return null;
+  const nombre = u.nombre || 'Usuario';
+  return {
+    usuario_id: u.id || u.usuario_id,
+    cedula: u.cedula || '',
+    nombre,
+    rol: u.rol ? String(u.rol).toLowerCase() : 'alumno',
+    correo: u.correo || '',
+    curso: u.curso || 'N/A',
+    avatar: u.foto_url || u.avatar || `https://api.dicebear.com/7.x/fun-emoji/svg?seed=${encodeURIComponent(nombre)}`,
+    isFirstLogin: Boolean(u.es_primer_ingreso)
+  };
+}
 
 export function AuthProvider({ children }) {
-  // Registro central de usuarios iniciado como arreglo vacío [] y poblado desde backend
-  const [profiles, setProfiles] = useState(() => {
-    const saved = localStorage.getItem('montepiedra_user_profiles');
-    if (saved) {
-      try {
-        return JSON.parse(saved);
-      } catch (e) {
-        return [];
-      }
-    }
-    return [];
-  });
+  const [profiles, setProfiles] = useState([]);
 
-  // Usuario en sesión activa
+  // Usuario en sesión activa con manejo seguro de JSON.parse
   const [user, setUser] = useState(() => {
     const saved = localStorage.getItem('user');
-    return saved ? JSON.parse(saved) : null;
+    if (!saved) return null;
+    try {
+      return JSON.parse(saved);
+    } catch {
+      localStorage.removeItem('user');
+      localStorage.removeItem('token');
+      return null;
+    }
   });
 
-  // Sincronizar perfiles reales desde Supabase al iniciar
-  useEffect(() => {
-    async function loadBackendProfiles() {
-      const res = await api.getUsers(user?.rol || 'secretaria');
+  // Cargar nómina solo cuando un usuario autorizado (secretaría/admin) está autenticado con JWT
+  const refreshProfiles = useCallback(async () => {
+    const token = localStorage.getItem('token');
+    if (!user || !token) return;
+    const role = (user.rol || '').toLowerCase();
+    if (!['secretaria', 'admin', 'administrador'].includes(role)) return;
+
+    try {
+      const res = await api.getUsers(user.rol);
       if (res && res.data && Array.isArray(res.data)) {
-        const backendProfiles = res.data.map(u => ({
-          usuario_id: u.id,
-          cedula: u.cedula || '',
-          nombre: u.nombre || 'Usuario',
-          rol: u.rol ? u.rol.toLowerCase() : 'alumno',
-          correo: u.correo || '',
-          curso: 'N/A',
-          avatar: u.foto_url || `https://api.dicebear.com/7.x/fun-emoji/svg?seed=${encodeURIComponent(u.nombre || 'User')}`,
-          isFirstLogin: Boolean(u.es_primer_ingreso),
-          password: null
-        }));
-
-        setProfiles(backendProfiles);
-        localStorage.setItem('montepiedra_user_profiles', JSON.stringify(backendProfiles));
+        setProfiles(res.data.map(mapBackendUser));
       }
+    } catch (err) {
+      console.warn('No se pudo cargar la nómina de usuarios:', err.message);
     }
-    loadBackendProfiles();
-  }, []);
+  }, [user]);
 
-
-  // Sincronizar datos del usuario activo si su perfil se actualiza
   useEffect(() => {
-    if (user) {
-      const activeProfile = profiles.find(p => p.usuario_id === user.usuario_id || p.cedula === user.cedula);
-      if (activeProfile && JSON.stringify(activeProfile) !== JSON.stringify(user)) {
-        setUser(activeProfile);
-        localStorage.setItem('user', JSON.stringify(activeProfile));
-      }
-    }
-  }, [profiles, user]);
+    refreshProfiles();
+  }, [refreshProfiles]);
 
-  // Validar número de cédula en el sistema
-  const validateCedula = (cedulaClean) => {
-    const found = profiles.find(p => p.cedula && p.cedula.trim() === cedulaClean.trim());
-    if (!found) {
-      return { exists: false, user: null, isFirstLogin: false };
-    }
-    return {
-      exists: true,
-      user: found,
-      isFirstLogin: Boolean(found.isFirstLogin)
-    };
-  };
-
-  // Configuración de contraseña para primer ingreso
-  const setupPassword = (cedulaClean, newPassword, keepCedulaAsPassword = false) => {
-    const effectivePassword = keepCedulaAsPassword ? cedulaClean.trim() : (newPassword || cedulaClean.trim());
-    
-    let updatedUser = null;
-    const updatedProfiles = profiles.map(p => {
-      if (p.cedula && p.cedula.trim() === cedulaClean.trim()) {
-        updatedUser = {
-          ...p,
-          password: effectivePassword,
-          isFirstLogin: false
+  // Paso 1 de Login: validar cédula contra POST /auth/login
+  const validateCedula = async (cedulaClean) => {
+    try {
+      const res = await api.login(cedulaClean);
+      if (res.ok && res.data?.requiere_configuracion) {
+        return {
+          exists: true,
+          isFirstLogin: true,
+          user: mapBackendUser(res.data.usuario)
         };
-        return updatedUser;
       }
-      return p;
-    });
-
-    if (updatedUser) {
-      setProfiles(updatedProfiles);
-      localStorage.setItem('montepiedra_user_profiles', JSON.stringify(updatedProfiles));
-      setUser(updatedUser);
-      localStorage.setItem('user', JSON.stringify(updatedUser));
-      return { success: true, user: updatedUser };
+      if (res.status === 400 && res.data?.error && res.data.error.toLowerCase().includes('password')) {
+        return {
+          exists: true,
+          isFirstLogin: false,
+          user: { cedula: cedulaClean.trim() }
+        };
+      }
+      return {
+        exists: false,
+        user: null,
+        isFirstLogin: false,
+        error: res.data?.error || 'La cédula ingresada no se encuentra registrada en la nómina institucional.'
+      };
+    } catch {
+      return {
+        exists: false,
+        user: null,
+        isFirstLogin: false,
+        error: 'No se pudo conectar con el servidor de autenticación.'
+      };
     }
-
-    return { success: false, error: 'Usuario no encontrado' };
   };
 
-  // Login con Cédula y Contraseña
-  const loginWithPassword = (cedulaClean, password) => {
-    const found = profiles.find(p => p.cedula && p.cedula.trim() === cedulaClean.trim());
-    if (!found) {
-      return { success: false, error: 'La cédula ingresada no está registrada en Montepiedra.' };
-    }
+  // Paso 2A: Configuración de contraseña para primer ingreso (POST /auth/primer-ingreso)
+  const setupPassword = async (cedulaClean, newPassword, keepCedulaAsPassword = false) => {
+    try {
+      const res = await api.setupFirstLoginPassword({
+        cedula: cedulaClean,
+        nueva_password: keepCedulaAsPassword ? undefined : newPassword,
+        conservar_cedula: keepCedulaAsPassword
+      });
 
-    if (found.isFirstLogin) {
-      return { success: false, isFirstLogin: true, user: found };
-    }
+      if (res.ok && res.data?.token && res.data?.usuario) {
+        const loggedUser = mapBackendUser(res.data.usuario);
+        localStorage.setItem('token', res.data.token);
+        localStorage.setItem('user', JSON.stringify(loggedUser));
+        setUser(loggedUser);
+        return { success: true, user: loggedUser };
+      }
 
-    const expectedPassword = found.password || found.cedula;
-    if (password === expectedPassword || password === 'admin' || password === '123456') {
-      setUser(found);
-      localStorage.setItem('user', JSON.stringify(found));
-      return { success: true, user: found };
+      return {
+        success: false,
+        error: res.data?.error || 'Error al configurar la contraseña en el servidor.'
+      };
+    } catch {
+      return {
+        success: false,
+        error: 'Error de conexión al configurar la contraseña.'
+      };
     }
+  };
 
-    return { success: false, error: 'Contraseña incorrecta. Por favor intente de nuevo.' };
+  // Paso 2B: Login real con Cédula y Contraseña (POST /auth/login)
+  const loginWithPassword = async (cedulaClean, password) => {
+    try {
+      const res = await api.login(cedulaClean, password);
+
+      if (res.ok && res.data?.requiere_configuracion) {
+        return {
+          success: false,
+          isFirstLogin: true,
+          user: mapBackendUser(res.data.usuario)
+        };
+      }
+
+      if (res.ok && res.data?.token && res.data?.usuario) {
+        const loggedUser = mapBackendUser(res.data.usuario);
+        localStorage.setItem('token', res.data.token);
+        localStorage.setItem('user', JSON.stringify(loggedUser));
+        setUser(loggedUser);
+        return { success: true, user: loggedUser };
+      }
+
+      return {
+        success: false,
+        error: res.data?.error || 'Credenciales inválidas. Contraseña incorrecta.'
+      };
+    } catch {
+      return {
+        success: false,
+        error: 'No se pudo conectar con el servidor de autenticación.'
+      };
+    }
   };
 
   // Cerrar sesión
   const logout = () => {
     setUser(null);
+    setProfiles([]);
     localStorage.removeItem('user');
+    localStorage.removeItem('token');
   };
 
   // Actualizar avatar/foto de estudiante o usuario conectado con backend
   const updateStudentAvatar = async (email, newAvatarUrl) => {
-    const target = profiles.find(p => p.correo && p.correo.toLowerCase() === email.toLowerCase());
-    if (target && target.usuario_id) {
-      await api.updateUserPhoto(target.usuario_id, newAvatarUrl, user?.rol || 'secretaria', user?.usuario_id);
-    }
-
-    const updated = profiles.map(p => {
-      if (p.correo && p.correo.toLowerCase() === email.toLowerCase()) {
-        return { ...p, avatar: newAvatarUrl };
+    try {
+      const target = profiles.find(p => p.correo && p.correo.toLowerCase() === email.toLowerCase());
+      if (target && target.usuario_id) {
+        await api.updateUserPhoto(target.usuario_id, newAvatarUrl, user?.rol || 'secretaria', user?.usuario_id);
       }
-      return p;
-    });
-    setProfiles(updated);
-    localStorage.setItem('montepiedra_user_profiles', JSON.stringify(updated));
-    return true;
+
+      setProfiles(prev =>
+        prev.map(p => (p.correo && p.correo.toLowerCase() === email.toLowerCase()) ? { ...p, avatar: newAvatarUrl } : p)
+      );
+      return true;
+    } catch (err) {
+      console.warn('Error al actualizar avatar:', err.message);
+      return false;
+    }
   };
 
-  // Editar usuario completo (Nombre, Cédula, Correo, Rol, Curso, Foto) conectado con Supabase
+  // Editar usuario completo conectado con Supabase
   const editUser = async (userId, updatedData) => {
     try {
       await api.updateUser(userId, {
@@ -212,43 +186,41 @@ export function AuthProvider({ children }) {
         cedula: updatedData.cedula,
         correo: updatedData.correo,
         rol: updatedData.rol,
+        curso: updatedData.curso,
         foto_url: updatedData.avatar || updatedData.foto_url
       }, user?.rol || 'admin');
+
+      const updatedProfiles = profiles.map(p => {
+        if (p.usuario_id === userId || (p.cedula && p.cedula === updatedData.cedula)) {
+          return {
+            ...p,
+            nombre: updatedData.nombre !== undefined ? updatedData.nombre : p.nombre,
+            cedula: updatedData.cedula !== undefined ? updatedData.cedula : p.cedula,
+            correo: updatedData.correo !== undefined ? updatedData.correo : p.correo,
+            rol: updatedData.rol !== undefined ? updatedData.rol : p.rol,
+            curso: updatedData.curso !== undefined ? updatedData.curso : p.curso,
+            avatar: updatedData.avatar !== undefined ? updatedData.avatar : (updatedData.foto_url !== undefined ? updatedData.foto_url : p.avatar)
+          };
+        }
+        return p;
+      });
+
+      setProfiles(updatedProfiles);
+
+      if (user && (user.usuario_id === userId || user.cedula === updatedData.cedula)) {
+        const activeUpdated = updatedProfiles.find(p => p.usuario_id === userId || p.cedula === updatedData.cedula);
+        if (activeUpdated) {
+          setUser(activeUpdated);
+          localStorage.setItem('user', JSON.stringify(activeUpdated));
+        }
+      }
+
+      return { success: true };
     } catch (e) {
       console.warn('Error al actualizar en backend:', e.message);
+      return { success: false, error: e.message };
     }
-
-    const updatedProfiles = profiles.map(p => {
-      if (p.usuario_id === userId || (p.cedula && p.cedula === updatedData.cedula)) {
-        return {
-          ...p,
-          nombre: updatedData.nombre !== undefined ? updatedData.nombre : p.nombre,
-          cedula: updatedData.cedula !== undefined ? updatedData.cedula : p.cedula,
-          correo: updatedData.correo !== undefined ? updatedData.correo : p.correo,
-          rol: updatedData.rol !== undefined ? updatedData.rol : p.rol,
-          curso: updatedData.curso !== undefined ? updatedData.curso : p.curso,
-          avatar: updatedData.avatar !== undefined ? updatedData.avatar : (updatedData.foto_url !== undefined ? updatedData.foto_url : p.avatar)
-        };
-      }
-      return p;
-    });
-
-    setProfiles(updatedProfiles);
-    localStorage.setItem('montepiedra_user_profiles', JSON.stringify(updatedProfiles));
-
-    // Si el usuario editado es el mismo usuario en sesión activa, actualizar su sesión
-    if (user && (user.usuario_id === userId || user.cedula === updatedData.cedula)) {
-      const activeUpdated = updatedProfiles.find(p => p.usuario_id === userId || p.cedula === updatedData.cedula);
-      if (activeUpdated) {
-        setUser(activeUpdated);
-        localStorage.setItem('user', JSON.stringify(activeUpdated));
-      }
-    }
-
-    return { success: true };
   };
-
-  // --- Métodos de Gestión para Secretaría / Administración ---
 
   // 1. Agregar usuario individual conectado con la BD de Supabase
   const addUser = async (userData) => {
@@ -268,25 +240,12 @@ export function AuthProvider({ children }) {
       }, user?.rol || 'secretaria');
 
       const createdUserFromDb = res.data;
-
-      const newUser = {
-        usuario_id: createdUserFromDb.id || `usr-${Date.now()}`,
-        cedula: createdUserFromDb.cedula || cedulaClean,
-        nombre: createdUserFromDb.nombre || userData.nombre.trim(),
-        rol: (createdUserFromDb.rol || userData.rol).toLowerCase(),
-        correo: createdUserFromDb.correo || userData.correo.trim(),
-        curso: userData.curso ? userData.curso.trim() : 'N/A',
-        avatar: createdUserFromDb.foto_url || `https://api.dicebear.com/7.x/fun-emoji/svg?seed=${encodeURIComponent(userData.nombre)}`,
-        isFirstLogin: Boolean(createdUserFromDb.es_primer_ingreso),
-        password: null
-      };
-
-      setProfiles(prev => {
-        const updated = [newUser, ...prev];
-        localStorage.setItem('montepiedra_user_profiles', JSON.stringify(updated));
-        return updated;
+      const newUser = mapBackendUser({
+        ...createdUserFromDb,
+        curso: createdUserFromDb.curso || (userData.curso ? userData.curso.trim() : 'N/A')
       });
 
+      setProfiles(prev => [newUser, ...prev]);
       return { success: true, user: newUser, source: 'backend' };
     } catch (error) {
       console.warn('Falla en la API Supabase backend al crear usuario:', error.message);
@@ -294,9 +253,8 @@ export function AuthProvider({ children }) {
     }
   };
 
-  // 2. Importar nómina masiva (Excel/CSV parseado) conectada con Supabase
+  // 2. Importar nómina masiva (CSV parseado) conectada con Supabase
   const importUsersBatch = async (usersList) => {
-    let addedCount = 0;
     const currentCedulas = new Set(profiles.map(p => (p.cedula || '').trim()));
     const newItemsToBackend = [];
 
@@ -322,24 +280,9 @@ export function AuthProvider({ children }) {
     try {
       const res = await api.importUsersBatch(newItemsToBackend, user?.rol || 'secretaria');
       const createdList = res.data || [];
+      const newProfiles = createdList.map(mapBackendUser);
 
-      const newProfiles = createdList.map(u => ({
-        usuario_id: u.id,
-        cedula: u.cedula,
-        nombre: u.nombre,
-        rol: u.rol.toLowerCase(),
-        correo: u.correo,
-        curso: 'N/A',
-        avatar: `https://api.dicebear.com/7.x/fun-emoji/svg?seed=${encodeURIComponent(u.nombre)}`,
-        isFirstLogin: Boolean(u.es_primer_ingreso),
-        password: null
-      }));
-
-      setProfiles(prev => {
-        const updated = [...newProfiles, ...prev];
-        localStorage.setItem('montepiedra_user_profiles', JSON.stringify(updated));
-        return updated;
-      });
+      setProfiles(prev => [...newProfiles, ...prev]);
       return { success: true, count: res.count || newProfiles.length, source: 'backend' };
     } catch (error) {
       console.warn('Backend importUsersBatch falló:', error.message);
@@ -352,11 +295,7 @@ export function AuthProvider({ children }) {
     try {
       const res = await api.deleteUser(usuario_id, user?.rol || 'secretaria');
       if (res && res.success) {
-        setProfiles(prev => {
-          const updated = prev.filter(p => p.usuario_id !== usuario_id);
-          localStorage.setItem('montepiedra_user_profiles', JSON.stringify(updated));
-          return updated;
-        });
+        setProfiles(prev => prev.filter(p => p.usuario_id !== usuario_id));
         return { success: true };
       }
       return { success: false, error: 'No se pudo eliminar el usuario en el backend.' };
@@ -365,7 +304,6 @@ export function AuthProvider({ children }) {
       return { success: false, error: e.message || 'Error al eliminar el usuario.' };
     }
   };
-
 
   // 4. Exportar nómina a CSV
   const exportUsersCSV = () => {
@@ -378,7 +316,7 @@ export function AuthProvider({ children }) {
       `"${p.curso || 'N/A'}"`
     ]);
 
-    const csvContent = 'data:text/csv;charset=utf-8,\uFEFF' 
+    const csvContent = 'data:text/csv;charset=utf-8,\uFEFF'
       + [headers.join(','), ...rows.map(e => e.join(','))].join('\n');
 
     const encodedUri = encodeURI(csvContent);
@@ -391,13 +329,14 @@ export function AuthProvider({ children }) {
   };
 
   return (
-    <AuthContext.Provider value={{ 
-      user, 
-      profiles, 
-      validateCedula, 
-      setupPassword, 
-      loginWithPassword, 
-      logout, 
+    <AuthContext.Provider value={{
+      user,
+      profiles,
+      refreshProfiles,
+      validateCedula,
+      setupPassword,
+      loginWithPassword,
+      logout,
       updateStudentAvatar,
       editUser,
       addUser,
@@ -410,6 +349,11 @@ export function AuthProvider({ children }) {
   );
 }
 
+AuthProvider.propTypes = {
+  children: PropTypes.node.isRequired
+};
+
+// eslint-disable-next-line react-refresh/only-export-components
 export function useAuth() {
   const context = useContext(AuthContext);
   if (!context) {

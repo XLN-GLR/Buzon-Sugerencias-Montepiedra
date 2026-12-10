@@ -68,6 +68,249 @@
   font-size: 1.2rem;
 }
 
+/* Notification Bell & Dropdown */
+.notificationWrapper {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.notificationButton {
+  position: relative;
+  background-color: var(--color-secondary-light);
+  border: 1px solid var(--color-border);
+  color: #4B5563;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: all var(--transition-fast);
+  box-shadow: var(--shadow-sm);
+}
+
+.notificationButton:hover {
+  background-color: var(--color-border);
+  color: #1F2937;
+  transform: scale(1.05);
+}
+
+:global(:root[data-theme="dark"]) .notificationButton {
+  background-color: #27272A;
+  border-color: #3F3F46;
+  color: #E4E4E7;
+}
+
+:global(:root[data-theme="dark"]) .notificationButton:hover {
+  background-color: #3F3F46;
+  border-color: var(--color-primary);
+  color: #FFFFFF;
+}
+
+.notificationBadge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 9999px;
+  background-color: var(--color-danger);
+  color: #FFFFFF;
+  font-size: 0.7rem;
+  font-weight: 700;
+  line-height: 18px;
+  text-align: center;
+  box-shadow: 0 0 0 2px var(--color-card-bg);
+}
+
+.notificationDropdown {
+  position: absolute;
+  top: calc(100% + 0.75rem);
+  right: 0;
+  width: 340px;
+  max-height: 420px;
+  background-color: var(--color-card-bg);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  z-index: 120;
+}
+
+:global(:root[data-theme="dark"]) .notificationDropdown {
+  background-color: #1F1F23;
+  border-color: #3F3F46;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.5);
+}
+
+.dropdownHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.85rem 1rem;
+  border-bottom: 1px solid var(--color-border);
+  background-color: var(--color-bg);
+}
+
+:global(:root[data-theme="dark"]) .dropdownHeader {
+  background-color: #18181B;
+  border-bottom-color: #3F3F46;
+}
+
+.dropdownTitle {
+  font-family: var(--font-title);
+  font-size: 0.95rem;
+  font-weight: 700;
+  color: var(--color-text);
+}
+
+.markAllButton {
+  background: none;
+  border: none;
+  color: var(--color-primary);
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0.25rem 0.4rem;
+  border-radius: var(--radius-sm);
+  transition: background-color var(--transition-fast), opacity var(--transition-fast);
+}
+
+.markAllButton:hover:not(:disabled) {
+  background-color: var(--color-primary-light);
+}
+
+.markAllButton:disabled {
+  color: var(--color-text-muted);
+  cursor: default;
+  opacity: 0.6;
+}
+
+:global(:root[data-theme="dark"]) .markAllButton {
+  color: #34D399;
+}
+
+:global(:root[data-theme="dark"]) .markAllButton:hover:not(:disabled) {
+  background-color: rgba(16, 185, 129, 0.15);
+}
+
+.notificationList {
+  overflow-y: auto;
+  max-height: 360px;
+  display: flex;
+  flex-direction: column;
+}
+
+.emptyNotifications {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 2rem 1.25rem;
+  text-align: center;
+  color: var(--color-text-muted);
+  gap: 0.5rem;
+}
+
+.emptyIcon {
+  opacity: 0.45;
+}
+
+.emptyText {
+  font-size: 0.875rem;
+  margin: 0;
+}
+
+.notificationItem {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid var(--color-border);
+  padding: 0.85rem 1rem;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  transition: background-color var(--transition-fast);
+}
+
+.notificationItem:last-child {
+  border-bottom: none;
+}
+
+.notificationItem:hover {
+  background-color: var(--color-bg);
+}
+
+:global(:root[data-theme="dark"]) .notificationItem {
+  border-bottom-color: #2E2E34;
+}
+
+:global(:root[data-theme="dark"]) .notificationItem:hover {
+  background-color: #27272A;
+}
+
+.notificationUnread {
+  background-color: var(--color-primary-light);
+}
+
+.notificationUnread:hover {
+  background-color: #D7EDE1;
+}
+
+:global(:root[data-theme="dark"]) .notificationUnread {
+  background-color: rgba(0, 108, 61, 0.22);
+}
+
+:global(:root[data-theme="dark"]) .notificationUnread:hover {
+  background-color: rgba(0, 108, 61, 0.32);
+}
+
+.notificationItemHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.notificationTitle {
+  font-size: 0.85rem;
+  font-weight: 700;
+  color: var(--color-text);
+  line-height: 1.3;
+}
+
+.unreadDot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background-color: var(--color-primary);
+  flex-shrink: 0;
+}
+
+:global(:root[data-theme="dark"]) .unreadDot {
+  background-color: #34D399;
+}
+
+.notificationMessage {
+  font-size: 0.8rem;
+  color: var(--color-text-muted);
+  margin: 0;
+  line-height: 1.4;
+}
+
+.notificationDate {
+  font-size: 0.72rem;
+  color: var(--color-text-muted);
+  margin-top: 0.15rem;
+}
+
 /* Profile Widget Link */
 .profileWidget {
   display: flex;

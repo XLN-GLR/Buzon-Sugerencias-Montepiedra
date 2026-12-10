@@ -1,4 +1,4 @@
-import React from 'react';
+import PropTypes from 'prop-types';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { ThemeProvider } from './context/ThemeContext';
 import { AuthProvider, useAuth } from './context/AuthContext';
@@ -46,6 +46,19 @@ function GuestRoute({ children }) {
   }
   return children;
 }
+
+ProtectedRoute.propTypes = {
+  children: PropTypes.node.isRequired
+};
+
+RoleRoute.propTypes = {
+  allowedRoles: PropTypes.arrayOf(PropTypes.string).isRequired,
+  children: PropTypes.node.isRequired
+};
+
+GuestRoute.propTypes = {
+  children: PropTypes.node.isRequired
+};
 
 export default function App() {
   return (

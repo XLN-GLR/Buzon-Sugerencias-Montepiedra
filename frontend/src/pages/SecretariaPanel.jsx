@@ -64,8 +64,9 @@ export default function SecretariaPanel() {
   const [editCedulaError, setEditCedulaError] = useState('');
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
 
-  // Mensajes de alerta
+  // Mensajes de alerta y estado de carga
   const [alert, setAlert] = useState({ type: '', message: '' });
+  const [actionLoading, setActionLoading] = useState(false);
 
   const showAlert = (type, message) => {
     setAlert({ type, message });
@@ -142,30 +143,39 @@ export default function SecretariaPanel() {
       return;
     }
 
-    const result = await addUser({
-      cedula: formCedula,
-      nombre: formNombre,
-      rol: formRol,
-      correo: formCorreo,
-      curso: formRol === 'alumno' ? formCurso : 'N/A'
-    });
+    setActionLoading(true);
+    try {
+      const result = await addUser({
+        cedula: formCedula,
+        nombre: formNombre,
+        rol: formRol,
+        correo: formCorreo,
+        curso: formRol === 'alumno' ? formCurso : 'N/A'
+      });
 
-    if (result.success) {
-      showAlert('success', `Estudiante/Usuario ${formNombre} registrado exitosamente en la nómina.`);
-      setFormCedula('');
-      setFormCedulaError('');
-      setFormNombre('');
-      setFormCorreo('');
-      setFormCurso('1ro de Bachillerato');
-      setActiveTab('nomina');
-    } else {
-      showAlert('error', result.error || 'Error al registrar el usuario.');
+      if (result.success) {
+        showAlert('success', `Estudiante/Usuario ${formNombre} registrado exitosamente en la nómina.`);
+        setFormCedula('');
+        setFormCedulaError('');
+        setFormNombre('');
+        setFormCorreo('');
+        setFormCurso('1ro de Bachillerato');
+        setActiveTab('nomina');
+      } else {
+        showAlert('error', result.error || 'Error al registrar el usuario.');
+      }
+    } finally {
+      setActionLoading(false);
     }
   };
 
-  // 2. Procesamiento y Parseo de Archivo (CSV / Excel)
+  // 2. Procesamiento y Parseo de Archivo (CSV)
   const handleFileUpload = (file) => {
     if (!file) return;
+    if (!file.name.toLowerCase().endsWith('.csv')) {
+      showAlert('error', 'Formato no soportado. Por favor sube un archivo .csv válido.');
+      return;
+    }
     setSelectedFileName(file.name);
 
     const reader = new FileReader();
@@ -210,16 +220,21 @@ export default function SecretariaPanel() {
   };
 
   const handleConfirmBatchImport = async () => {
-    if (parsedPreview.length === 0) return;
+    if (parsedPreview.length === 0 || actionLoading) return;
 
-    const result = await importUsersBatch(parsedPreview);
-    if (result.success) {
-      showAlert('success', `¡Importación completada! Se añadieron ${result.count} nuevos usuarios a la nómina.`);
-      setParsedPreview([]);
-      setSelectedFileName('');
-      setActiveTab('nomina');
-    } else {
-      showAlert('error', 'Error al procesar la importación masiva.');
+    setActionLoading(true);
+    try {
+      const result = await importUsersBatch(parsedPreview);
+      if (result.success) {
+        showAlert('success', `¡Importación completada! Se añadieron ${result.count} nuevos usuarios a la nómina.`);
+        setParsedPreview([]);
+        setSelectedFileName('');
+        setActiveTab('nomina');
+      } else {
+        showAlert('error', result.error || 'Error al procesar la importación masiva.');
+      }
+    } finally {
+      setActionLoading(false);
     }
   };
 
@@ -254,14 +269,19 @@ export default function SecretariaPanel() {
       return;
     }
 
-    const result = await editUser(editingUser.usuario_id, editingUser);
-    if (result.success) {
-      showAlert('success', `Datos de ${editingUser.nombre} actualizados correctamente en la nómina.`);
-      setIsEditModalOpen(false);
-      setEditingUser(null);
-      setEditCedulaError('');
-    } else {
-      showAlert('error', 'No se pudieron guardar los cambios del usuario.');
+    setActionLoading(true);
+    try {
+      const result = await editUser(editingUser.usuario_id, editingUser);
+      if (result.success) {
+        showAlert('success', `Datos de ${editingUser.nombre} actualizados correctamente en la nómina.`);
+        setIsEditModalOpen(false);
+        setEditingUser(null);
+        setEditCedulaError('');
+      } else {
+        showAlert('error', result.error || 'No se pudieron guardar los cambios del usuario.');
+      }
+    } finally {
+      setActionLoading(false);
     }
   };
 
@@ -581,10 +601,10 @@ export default function SecretariaPanel() {
               <button 
                 type="submit" 
                 className="btn btn-primary"
-                disabled={Boolean(formCedulaError) || !formCedula}
+                disabled={actionLoading || Boolean(formCedulaError) || !formCedula}
                 style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}
               >
-                <Save size={15} /> Registrar en Nómina
+                <Save size={15} /> {actionLoading ? 'Registrando...' : 'Registrar en Nómina'}
               </button>
             </div>
           </form>
@@ -598,7 +618,7 @@ export default function SecretariaPanel() {
             <FolderUp size={22} /> Carga Masiva de Nómina Escolar
           </h2>
           <p className="section-card-subtitle">
-            Sube un archivo de hoja de cálculo (.xlsx, .csv) con la nómina de estudiantes para importarlos automáticamente.
+            Sube un archivo en formato CSV (.csv) con la nómina de estudiantes para importarlos automáticamente.
           </p>
 
           {/* Zona Drag & Drop */}
@@ -617,13 +637,13 @@ export default function SecretariaPanel() {
             <div className="dropzone-icon" style={{ display: 'flex', justifyContent: 'center', marginBottom: '0.5rem' }}>
               <FileSpreadsheet size={44} style={{ color: 'var(--color-primary)' }} />
             </div>
-            <h3>Arrastra y suelta aquí tu archivo Excel o CSV</h3>
+            <h3>Arrastra y suelta aquí tu archivo CSV</h3>
             <p>o haz clic en el botón para explorar tus documentos</p>
             
             <input
               type="file"
               id="file-upload-input"
-              accept=".csv, .xlsx, .xls, .txt"
+              accept=".csv"
               style={{ display: 'none' }}
               onChange={(e) => {
                 if (e.target.files && e.target.files[0]) {
@@ -676,9 +696,10 @@ export default function SecretariaPanel() {
                 <button 
                   className="btn btn-primary"
                   onClick={handleConfirmBatchImport}
+                  disabled={actionLoading}
                   style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}
                 >
-                  <UploadCloud size={16} /> Confirmar e Importar Nómina
+                  <UploadCloud size={16} /> {actionLoading ? 'Importando...' : 'Confirmar e Importar Nómina'}
                 </button>
               </div>
 
@@ -825,10 +846,10 @@ export default function SecretariaPanel() {
                 <button 
                   type="submit" 
                   className="btn btn-primary"
-                  disabled={Boolean(editCedulaError) || !editingUser.cedula}
+                  disabled={actionLoading || Boolean(editCedulaError) || !editingUser.cedula}
                   style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}
                 >
-                  <Save size={15} /> Guardar Cambios
+                  <Save size={15} /> {actionLoading ? 'Guardando...' : 'Guardar Cambios'}
                 </button>
               </div>
             </form>

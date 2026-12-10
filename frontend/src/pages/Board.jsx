@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { api, getAuthorInfo, formatRole } from '../utils/api';
@@ -17,21 +17,30 @@ import {
   Clock, 
   AlertOctagon, 
   AlertTriangle, 
-  CheckCircle2, 
   User, 
   Wifi, 
   ChevronLeft, 
   ChevronRight,
-  MessageSquare
+  MessageSquare,
+  Trash2,
+  Edit3,
+  Upload,
+  Loader2,
+  Globe,
+  FileText,
+  EyeOff
 } from 'lucide-react';
 import './Pages.css';
 
 const ITEMS_PER_PAGE = 6;
+const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
+const MAX_IMAGE_SIZE_BYTES = 3 * 1024 * 1024; // 3 MB
 
 export default function Board() {
   const { user } = useAuth();
   const navigate = useNavigate();
 
+  const [activeTab, setActiveTab] = useState('public'); // 'public' | 'mine'
   const [suggestions, setSuggestions] = useState([]);
   const [loading, setLoading] = useState(true);
   const [filterCategory, setFilterCategory] = useState('Todas');
@@ -40,6 +49,7 @@ export default function Board() {
   const [sortBy, setSortBy] = useState('recientes'); // 'recientes', 'antiguas', 'votadas'
   const [errorMessage, setErrorMessage] = useState('');
   const [votingId, setVotingId] = useState(null);
+  const [deletingId, setDeletingId] = useState(null);
 
   // Paginación estricta de 6 sugerencias por página
   const [currentPage, setCurrentPage] = useState(1);
@@ -56,67 +66,60 @@ export default function Board() {
   const [commentErrorStatus, setCommentErrorStatus] = useState(null);
   const [commentSubmitting, setCommentSubmitting] = useState(false);
 
-  const syncCommentCountsFromBackend = async (items) => {
-    if (!items || items.length === 0) return;
-    try {
-      const userRole = user ? user.rol : 'alumno';
-      const results = await Promise.allSettled(
-        items.map(async (item) => {
-          const res = await api.getComments(item.id, userRole);
-          const list = res.data || [];
-          return { id: item.id, count: list.length };
-        })
-      );
+  // Estados para el Modal de Edición de Sugerencia Propia
+  const [editingSug, setEditingSug] = useState(null);
+  const [editTitulo, setEditTitulo] = useState('');
+  const [editDescripcion, setEditDescripcion] = useState('');
+  const [editCategoria, setEditCategoria] = useState('Academico');
+  const [editFotoUrl, setEditFotoUrl] = useState('');
+  const [editEsAnonimo, setEditEsAnonimo] = useState(true);
+  const [editError, setEditError] = useState('');
+  const [editSubmitting, setEditSubmitting] = useState(false);
+  const [editUploadingImage, setEditUploadingImage] = useState(false);
+  const [editUploadError, setEditUploadError] = useState('');
+  const editFileInputRef = useRef(null);
 
-      const serverCounts = {};
-      results.forEach((r) => {
-        if (r.status === 'fulfilled' && r.value) {
-          serverCounts[r.value.id] = r.value.count;
-        }
-      });
-
-      setCommentCounts(prev => ({
-        ...prev,
-        ...serverCounts
-      }));
-    } catch (e) {
-      console.warn('Error al sincronizar conteos de comentarios con el servidor:', e);
-    }
-  };
-
-  const loadSuggestions = async () => {
+  const loadSuggestions = useCallback(async () => {
     setLoading(true);
     setErrorMessage('');
     try {
-      const userId = user ? (user.usuario_id || user.cedula) : null;
-      const result = await api.getSuggestions(user ? user.rol : 'alumno', userId);
+      let result;
+      if (activeTab === 'mine' && user) {
+        result = await api.getMySuggestions();
+      } else {
+        const userId = user ? (user.usuario_id || user.cedula) : null;
+        result = await api.getSuggestions(user ? user.rol : 'alumno', userId);
+      }
       const suggestionsData = result.data || [];
       setSuggestions(suggestionsData);
 
-      // Cargar conteos inmediatos de comentarios desde la caché local para renderizado sin parpadeos
+      // Usar comentarios_count provisto directamente por GET /sugerencias (sin peticiones N+1)
       const counts = {};
       for (const item of suggestionsData) {
-        counts[item.id] = api.getCommentCount(item.id);
+        counts[item.id] = item.comentarios_count ?? 0;
       }
       setCommentCounts(counts);
-
-      // Sincronizar en segundo plano con el servidor para obtener los conteos exactos de todos los comentarios anteriores
-      syncCommentCountsFromBackend(suggestionsData);
     } catch (err) {
-      setErrorMessage('No se pudieron cargar las sugerencias del servidor.');
+      setErrorMessage(err.message || 'No se pudieron cargar las sugerencias del servidor.');
     } finally {
       setLoading(false);
     }
-  };
+  }, [user, activeTab]);
+
+  useEffect(() => {
+    if (!user && activeTab === 'mine') {
+      setActiveTab('public');
+    }
+  }, [user, activeTab]);
 
   useEffect(() => {
     loadSuggestions();
-  }, [user]);
+  }, [loadSuggestions]);
 
-  // Resetear paginación al cambiar criterios de búsqueda o filtros
+  // Resetear paginación al cambiar criterios de búsqueda, filtros o pestaña
   useEffect(() => {
     setCurrentPage(1);
-  }, [searchTerm, filterCategory, filterStatus, sortBy]);
+  }, [searchTerm, filterCategory, filterStatus, sortBy, activeTab]);
 
   // Manejo de votación con Toggle
   const handleVote = async (id, voteType, e) => {
@@ -126,37 +129,42 @@ export default function Board() {
     setVotingId(id);
     const userId = user.usuario_id || user.cedula || 'usr-default';
 
-    const result = await api.voteSuggestion(id, voteType, userId, user.rol);
-    setVotingId(null);
+    try {
+      const result = await api.voteSuggestion(id, voteType, userId, user.rol);
 
-    if (result.success) {
-      const newLikes = result.likes !== undefined ? result.likes : (result.votos !== undefined ? result.votos : 0);
-      const newDislikes = result.dislikes !== undefined ? result.dislikes : 0;
+      if (result.success) {
+        const newLikes = result.likes !== undefined ? result.likes : (result.votos !== undefined ? result.votos : 0);
+        const newDislikes = result.dislikes !== undefined ? result.dislikes : 0;
 
-      setSuggestions(prev =>
-        prev.map(s => {
-          if (s.id === id) {
-            return {
-              ...s,
-              votos: newLikes,
-              likes: newLikes,
-              dislikes: newDislikes,
-              user_vote: result.currentVote
-            };
-          }
-          return s;
-        })
-      );
+        setSuggestions(prev =>
+          prev.map(s => {
+            if (s.id === id) {
+              return {
+                ...s,
+                votos: newLikes,
+                likes: newLikes,
+                dislikes: newDislikes,
+                user_vote: result.currentVote
+              };
+            }
+            return s;
+          })
+        );
 
-      if (activeCommentsSug && activeCommentsSug.id === id) {
-        setActiveCommentsSug(prev => ({
-          ...prev,
-          votos: newLikes,
-          likes: newLikes,
-          dislikes: newDislikes,
-          user_vote: result.currentVote
-        }));
+        if (activeCommentsSug && activeCommentsSug.id === id) {
+          setActiveCommentsSug(prev => ({
+            ...prev,
+            votos: newLikes,
+            likes: newLikes,
+            dislikes: newDislikes,
+            user_vote: result.currentVote
+          }));
+        }
       }
+    } catch (err) {
+      setErrorMessage(err.message || 'No se pudo registrar tu voto. Intenta nuevamente.');
+    } finally {
+      setVotingId(null);
     }
   };
 
@@ -165,20 +173,26 @@ export default function Board() {
     if (e) e.stopPropagation();
     setActiveCommentsSug(sug);
     setCommentsLoading(true);
+    setComments([]);
     setCommentError('');
     setCommentErrorStatus(null);
     setNewCommentText('');
 
-    const res = await api.getComments(sug.id, user ? user.rol : 'alumno');
-    const fetchedComments = res.data || [];
-    setComments(fetchedComments);
-    setCommentsLoading(false);
+    try {
+      const res = await api.getComments(sug.id, user ? user.rol : 'alumno');
+      const fetchedComments = res.data || [];
+      setComments(fetchedComments);
 
-    // Actualizar conteo en tiempo real
-    setCommentCounts(prev => ({
-      ...prev,
-      [sug.id]: fetchedComments.length
-    }));
+      // Actualizar conteo en tiempo real
+      setCommentCounts(prev => ({
+        ...prev,
+        [sug.id]: fetchedComments.length
+      }));
+    } catch (err) {
+      setCommentError(err.message || 'No se pudieron cargar los comentarios del servidor.');
+    } finally {
+      setCommentsLoading(false);
+    }
   };
 
   // Enviar comentario
@@ -209,13 +223,6 @@ export default function Board() {
 
       setComments(prev => {
         const updated = [...prev, addedComment];
-        // Sincronizar en localStorage inmediatamente con la lista completa actualizada
-        try {
-          localStorage.setItem(`comments_${activeCommentsSug.id}`, JSON.stringify(updated));
-        } catch (err) {
-          console.warn('Error al persistir comments en localStorage:', err);
-        }
-        // Actualizar el contador numérico de comentarios en tiempo real
         setCommentCounts(cPrev => ({
           ...cPrev,
           [activeCommentsSug.id]: updated.length
@@ -256,12 +263,37 @@ export default function Board() {
     }
   };
 
+  // Eliminar comentario (solo profesores y administradores)
+  const handleDeleteComment = async (commentId) => {
+    if (!activeCommentsSug || !user) return;
+    const role = (user.rol || '').toLowerCase();
+    if (!['profesor', 'admin', 'administrador'].includes(role)) return;
+    if (!window.confirm('¿Estás seguro de eliminar este comentario del debate?')) return;
+
+    try {
+      await api.deleteComment(activeCommentsSug.id, commentId, user.rol, user.usuario_id || user.cedula);
+      setComments(prev => {
+        const updated = prev.filter(c => c.id !== commentId);
+        setCommentCounts(cPrev => ({
+          ...cPrev,
+          [activeCommentsSug.id]: updated.length
+        }));
+        return updated;
+      });
+    } catch (err) {
+      setCommentError(err.message || 'No se pudo eliminar el comentario.');
+    }
+  };
+
   const handleAuthorClick = (authorInfo, e) => {
     if (e) e.stopPropagation();
     if (!authorInfo.canInteract || authorInfo.isDeleted || authorInfo.isAnonymous) {
       return;
     }
-    navigate('/perfil');
+    const currentUserId = user?.usuario_id || user?.cedula;
+    if (currentUserId && authorInfo.authorId === currentUserId) {
+      navigate('/perfil');
+    }
   };
 
   // Filtrado y Ordenamiento
@@ -315,6 +347,140 @@ export default function Board() {
     return estado.toLowerCase().replace(/\s+/g, '-');
   };
 
+  const canManageSuggestion = (item) => {
+    if (!user || !user.usuario_id || !item) return false;
+    const isOwner = String(item.usuario_id) === String(user?.usuario_id);
+    const isPending = String(item.estado || 'pendiente').toLowerCase() === 'pendiente';
+    return isOwner && isPending;
+  };
+
+  const handleOpenEditModal = (item, e) => {
+    if (e) e.stopPropagation();
+    setEditingSug(item);
+    setEditTitulo(item.titulo || '');
+    setEditDescripcion(item.descripcion || '');
+    setEditCategoria(item.categoria || 'Academico');
+    setEditFotoUrl(item.foto_url || '');
+    setEditEsAnonimo(Boolean(item.es_anonimo));
+    setEditError('');
+    setEditUploadError('');
+    setEditSubmitting(false);
+    setEditUploadingImage(false);
+    if (editFileInputRef.current) {
+      editFileInputRef.current.value = '';
+    }
+  };
+
+  const handleCloseEditModal = () => {
+    if (editSubmitting || editUploadingImage) return;
+    setEditingSug(null);
+    setEditError('');
+    setEditUploadError('');
+  };
+
+  const handleEditImageSelect = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    e.target.value = '';
+    setEditUploadError('');
+
+    if (!ALLOWED_IMAGE_TYPES.includes(file.type)) {
+      setEditUploadError('Formato no permitido. Solo se aceptan imágenes JPG, PNG o WEBP.');
+      return;
+    }
+
+    if (file.size > MAX_IMAGE_SIZE_BYTES) {
+      setEditUploadError('La imagen supera el tamaño máximo permitido de 3 MB.');
+      return;
+    }
+
+    setEditUploadingImage(true);
+    try {
+      const result = await api.uploadImage(file);
+      setEditFotoUrl(result.url || '');
+    } catch (err) {
+      const msg = err.response?.data?.error || err.message || 'No se pudo subir la imagen. Intenta de nuevo.';
+      setEditUploadError(msg);
+    } finally {
+      setEditUploadingImage(false);
+    }
+  };
+
+  const handleSaveEdit = async (e) => {
+    e.preventDefault();
+    if (!editingSug || editUploadingImage) return;
+
+    if (!editTitulo.trim() || !editDescripcion.trim()) {
+      setEditError('Por favor completa el título y la descripción sin dejar campos vacíos.');
+      return;
+    }
+
+    setEditSubmitting(true);
+    setEditError('');
+
+    try {
+      const res = await api.updateSuggestion(editingSug.id, {
+        titulo: editTitulo.trim(),
+        descripcion: editDescripcion.trim(),
+        categoria: editCategoria,
+        foto_url: editFotoUrl.trim() || null,
+        es_anonimo: editEsAnonimo
+      });
+
+      const updatedFields = res.data || {
+        titulo: editTitulo.trim(),
+        descripcion: editDescripcion.trim(),
+        categoria: editCategoria,
+        foto_url: editFotoUrl.trim() || null,
+        es_anonimo: editEsAnonimo
+      };
+
+      setSuggestions(prev =>
+        prev.map(s => (s.id === editingSug.id ? { ...s, ...updatedFields } : s))
+      );
+
+      if (activeCommentsSug && activeCommentsSug.id === editingSug.id) {
+        setActiveCommentsSug(prev => ({ ...prev, ...updatedFields }));
+      }
+
+      setEditingSug(null);
+    } catch (err) {
+      const status = err.status || err.response?.status;
+      const apiMessage = err.response?.data?.error || err.data?.error || err.message;
+      if (status === 400 || status === 409) {
+        setEditError(apiMessage || 'No se pudo actualizar la sugerencia. Revisa el contenido o el estado actual.');
+      } else {
+        setEditError(apiMessage || 'Error en el servidor al actualizar la sugerencia.');
+      }
+    } finally {
+      setEditSubmitting(false);
+    }
+  };
+
+  const handleDeleteSuggestion = async (item, e) => {
+    if (e) e.stopPropagation();
+    if (!user || !item) return;
+
+    if (!window.confirm('¿Estás seguro de que deseas eliminar esta sugerencia? Esta acción no se puede deshacer.')) {
+      return;
+    }
+
+    setDeletingId(item.id);
+    setErrorMessage('');
+    try {
+      await api.deleteSuggestion(item.id, user.rol);
+      setSuggestions(prev => prev.filter(s => s.id !== item.id));
+      if (activeCommentsSug && activeCommentsSug.id === item.id) {
+        setActiveCommentsSug(null);
+      }
+    } catch (err) {
+      setErrorMessage(err.message || 'No se pudo eliminar la sugerencia.');
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
   return (
     <div className="container">
       {/* Cabecera del Tablero */}
@@ -339,6 +505,32 @@ export default function Board() {
         <div className="alert-banner alert-error" style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
           <AlertOctagon size={18} />
           <span>{errorMessage}</span>
+        </div>
+      )}
+
+      {/* Selector de Pestañas (solo usuarios autenticados) */}
+      {user && (
+        <div className="board-tabs-nav" role="tablist" aria-label="Vistas del tablero">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'public'}
+            className={`board-tab-btn ${activeTab === 'public' ? 'active' : ''}`}
+            onClick={() => setActiveTab('public')}
+          >
+            <Globe size={16} />
+            <span>Tablero Público</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'mine'}
+            className={`board-tab-btn ${activeTab === 'mine' ? 'active' : ''}`}
+            onClick={() => setActiveTab('mine')}
+          >
+            <FileText size={16} />
+            <span>Mis Sugerencias</span>
+          </button>
         </div>
       )}
 
@@ -434,7 +626,7 @@ export default function Board() {
               const isPopular = likesCount >= 5;
               const currentItemComments = commentCounts[item.id] !== undefined 
                 ? commentCounts[item.id] 
-                : api.getCommentCount(item.id);
+                : (item.comentarios_count ?? 0);
 
               return (
                 <div
@@ -450,6 +642,11 @@ export default function Board() {
                         <span className={`badge badge-${(item.categoria || 'otros').toLowerCase()}`}>
                           {getCategoryLabel(item.categoria)}
                         </span>
+                        {activeTab === 'mine' && item.es_anonimo && (
+                          <span className="badge badge-anon-mine" title="Enviada de forma anónima">
+                            <EyeOff size={12} style={{ marginRight: '0.2rem' }} /> Anónima
+                          </span>
+                        )}
                         {isPopular && (
                           <span className="badge badge-popular animate-pulse" title="¡Propuesta muy votada por la comunidad!">
                             <Flame size={12} style={{ marginRight: '0.2rem' }} /> Popular
@@ -477,7 +674,31 @@ export default function Board() {
                         <div className="response-header">
                           <MessageSquare size={14} style={{ marginRight: '0.35rem' }} /> Respuesta Institucional:
                         </div>
-                        <p className="response-text">"{item.respuesta_moderador}"</p>
+                        <p className="response-text">&ldquo;{item.respuesta_moderador}&rdquo;</p>
+                      </div>
+                    )}
+
+                    {canManageSuggestion(item) && (
+                      <div className="card-owner-actions" onClick={(e) => e.stopPropagation()}>
+                        <button
+                          type="button"
+                          className="btn-card-action btn-card-edit"
+                          onClick={(e) => handleOpenEditModal(item, e)}
+                          title="Editar sugerencia"
+                        >
+                          <Edit3 size={14} />
+                          <span>Editar</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-card-action btn-card-delete"
+                          onClick={(e) => handleDeleteSuggestion(item, e)}
+                          disabled={deletingId === item.id}
+                          title="Eliminar sugerencia"
+                        >
+                          <Trash2 size={14} />
+                          <span>{deletingId === item.id ? 'Eliminando...' : 'Eliminar'}</span>
+                        </button>
                       </div>
                     )}
 
@@ -668,12 +889,12 @@ export default function Board() {
 
                   {/* Respuesta oficial de Moderación si existe */}
                   {activeCommentsSug.respuesta_moderador && (
-                    <div className="card-response" style={{ marginTop: '1rem' }}>
-                      <div className="response-header">
-                        <MessageSquare size={14} style={{ marginRight: '0.35rem' }} /> Respuesta Institucional:
+                      <div className="card-response" style={{ marginTop: '1rem' }}>
+                        <div className="response-header">
+                          <MessageSquare size={14} style={{ marginRight: '0.35rem' }} /> Respuesta Institucional:
+                        </div>
+                        <p className="response-text">&ldquo;{activeCommentsSug.respuesta_moderador}&rdquo;</p>
                       </div>
-                      <p className="response-text">"{activeCommentsSug.respuesta_moderador}"</p>
-                    </div>
                   )}
 
                   {/* Botones Interactivos de Votación */}
@@ -729,6 +950,8 @@ export default function Board() {
                         const authorAvatar = com.usuarios?.foto_url || com.foto_url || `https://api.dicebear.com/7.x/fun-emoji/svg?seed=${encodeURIComponent(authorName)}`;
                         const displayDate = com.created_at ? new Date(com.created_at).toLocaleString() : 'Reciente';
 
+                        const canModerateComments = user && ['profesor', 'admin', 'administrador'].includes((user.rol || '').toLowerCase());
+
                         return (
                           <div key={com.id || index} className="comment-item-card">
                             <img src={authorAvatar} alt={authorName} className="comment-avatar" />
@@ -741,6 +964,17 @@ export default function Board() {
                                   </span>
                                 )}
                                 <span className="comment-date">{displayDate}</span>
+                                {canModerateComments && com.id && (
+                                  <button
+                                    type="button"
+                                    className="btn-delete-row"
+                                    onClick={() => handleDeleteComment(com.id)}
+                                    title="Eliminar comentario"
+                                    style={{ marginLeft: 'auto', padding: '0.2rem 0.4rem' }}
+                                  >
+                                    <Trash2 size={13} />
+                                  </button>
+                                )}
                               </div>
                               <p className="comment-text">{com.texto}</p>
                             </div>
@@ -797,6 +1031,175 @@ export default function Board() {
           </div>
         );
       })()}
+      {/* MODAL DE EDICIÓN DE SUGERENCIA PROPIA */}
+      {editingSug && (
+        <div className="modal-backdrop" onClick={handleCloseEditModal}>
+          <div className="modal-content edit-suggestion-modal animate-fadeIn" onClick={(e) => e.stopPropagation()}>
+            <div className="edit-modal-header">
+              <h2 className="edit-modal-title">
+                <Edit3 size={20} />
+                <span>Editar Sugerencia</span>
+              </h2>
+              <button
+                type="button"
+                className="modal-close"
+                onClick={handleCloseEditModal}
+                aria-label="Cerrar modal de edición"
+                disabled={editSubmitting || editUploadingImage}
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            {editError && (
+              <div className="alert-banner alert-error" style={{ marginBottom: '1rem' }}>
+                <AlertOctagon size={18} style={{ flexShrink: 0 }} />
+                <span>{editError}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleSaveEdit} className="edit-suggestion-form">
+              <div className="form-group">
+                <label className="form-label" htmlFor="edit-titulo">Título de la propuesta</label>
+                <input
+                  id="edit-titulo"
+                  type="text"
+                  className="form-control"
+                  value={editTitulo}
+                  onChange={(e) => setEditTitulo(e.target.value)}
+                  disabled={editSubmitting}
+                  placeholder="Título claro y conciso"
+                  required
+                />
+              </div>
+
+              <div className="form-group">
+                <label className="form-label" htmlFor="edit-categoria">Categoría</label>
+                <select
+                  id="edit-categoria"
+                  className="form-control"
+                  value={editCategoria}
+                  onChange={(e) => setEditCategoria(e.target.value)}
+                  disabled={editSubmitting}
+                >
+                  <option value="Academico">Académico</option>
+                  <option value="Infraestructura">Infraestructura</option>
+                  <option value="Convivencia">Convivencia / Actividades</option>
+                  <option value="Otros">Otros</option>
+                </select>
+              </div>
+
+              <div className="form-group">
+                <label className="form-label" htmlFor="edit-descripcion">Descripción</label>
+                <textarea
+                  id="edit-descripcion"
+                  className="form-control"
+                  rows={4}
+                  value={editDescripcion}
+                  onChange={(e) => setEditDescripcion(e.target.value)}
+                  disabled={editSubmitting}
+                  placeholder="Explica los detalles de tu propuesta..."
+                  required
+                />
+              </div>
+
+              <div className="form-group">
+                <label className="form-label" htmlFor="edit-foto-url">Imagen adjunta (opcional)</label>
+                <div className="edit-image-controls">
+                  <input
+                    id="edit-foto-url"
+                    type="text"
+                    className="form-control"
+                    value={editFotoUrl}
+                    onChange={(e) => setEditFotoUrl(e.target.value)}
+                    disabled={editSubmitting || editUploadingImage}
+                    placeholder="https://... o sube una nueva imagen"
+                  />
+                  <input
+                    ref={editFileInputRef}
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    onChange={handleEditImageSelect}
+                    style={{ display: 'none' }}
+                    id="edit-image-file-input"
+                  />
+                  <button
+                    type="button"
+                    className="btn-upload-edit"
+                    onClick={() => editFileInputRef.current?.click()}
+                    disabled={editSubmitting || editUploadingImage}
+                  >
+                    {editUploadingImage ? (
+                      <>
+                        <Loader2 size={15} className="spin-icon" />
+                        <span>Subiendo...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Upload size={15} />
+                        <span>Subir foto</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+                <small className="edit-image-hint">Formatos permitidos: JPG, PNG o WEBP (máx. 3 MB).</small>
+
+                {editUploadError && (
+                  <div className="alert-banner alert-error" style={{ marginTop: '0.5rem', marginBottom: 0, padding: '0.6rem 0.75rem', fontSize: '0.85rem' }}>
+                    <AlertTriangle size={16} style={{ flexShrink: 0 }} />
+                    <span>{editUploadError}</span>
+                  </div>
+                )}
+
+                {editFotoUrl && (
+                  <div className="edit-image-preview-box">
+                    <img src={editFotoUrl} alt="Vista previa" className="edit-image-preview" />
+                    <button
+                      type="button"
+                      className="btn-remove-edit-img"
+                      onClick={() => setEditFotoUrl('')}
+                      disabled={editSubmitting || editUploadingImage}
+                      title="Quitar imagen"
+                    >
+                      <X size={14} />
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="form-group">
+                <label className="edit-anon-checkbox">
+                  <input
+                    type="checkbox"
+                    checked={editEsAnonimo}
+                    onChange={(e) => setEditEsAnonimo(e.target.checked)}
+                    disabled={editSubmitting}
+                  />
+                  <span>Mantener esta sugerencia como anónima en el tablero público</span>
+                </label>
+              </div>
+
+              <div className="edit-modal-footer">
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={handleCloseEditModal}
+                  disabled={editSubmitting || editUploadingImage}
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={editSubmitting || editUploadingImage}
+                >
+                  {editSubmitting ? 'Guardando...' : 'Guardar Cambios'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

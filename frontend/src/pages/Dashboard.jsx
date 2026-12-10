@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { api, getAuthorInfo, formatRole } from '../utils/api';
 import {
@@ -57,7 +57,7 @@ export default function Dashboard() {
   const [successBanner, setSuccessBanner] = useState('');
   const [errorBanner, setErrorBanner] = useState('');
 
-  const loadData = async () => {
+  const loadData = useCallback(async () => {
     setLoading(true);
     setErrorBanner('');
     try {
@@ -68,11 +68,11 @@ export default function Dashboard() {
     } finally {
       setLoading(false);
     }
-  };
+  }, [user]);
 
   useEffect(() => {
     loadData();
-  }, [user]);
+  }, [loadData]);
 
   const triggerSuccessAlert = (message) => {
     setSuccessBanner(message);
@@ -115,7 +115,7 @@ export default function Dashboard() {
     setErrorBanner('');
 
     try {
-      const result = await api.updateSuggestionModeration(
+      await api.updateSuggestionModeration(
         selectedItem.id,
         newStatus,
         responseText,
@@ -192,7 +192,7 @@ export default function Dashboard() {
     })
     .sort((a, b) => {
       if (sortBy === 'votadas') {
-        return (b.votos || 0) - (a.votos || 0);
+        return (b.likes || b.votos || 0) - (a.likes || a.votos || 0);
       }
       const dateA = new Date(a.created_at || 0);
       const dateB = new Date(b.created_at || 0);
@@ -366,7 +366,7 @@ export default function Dashboard() {
                           {item.respuesta_moderador && (
                             <div style={{ marginTop: '0.4rem', fontSize: '0.8rem', color: 'var(--color-primary)', display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
                               <MessageSquare size={13} />
-                              <em>"{item.respuesta_moderador}"</em>
+                              <em>&ldquo;{item.respuesta_moderador}&rdquo;</em>
                             </div>
                           )}
                         </td>
