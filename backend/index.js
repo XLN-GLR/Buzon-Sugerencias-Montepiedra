@@ -1205,11 +1205,15 @@ app.post('/usuarios/registro-masivo', verifyToken, requireRole('secretaria', 'ad
         const rolVal = usuario.rol && String(usuario.rol).trim() !== ''
           ? String(usuario.rol).trim().toLowerCase()
           : 'alumno';
+        const cleanCurso = usuario.curso !== undefined && usuario.curso !== null && String(usuario.curso).trim() !== ''
+          ? String(usuario.curso).trim()
+          : (rolVal === 'alumno' ? null : 'N/A');
         return {
           cedula: String(usuario.cedula).trim(),
           nombre: String(usuario.nombre).trim(),
           correo: String(usuario.correo).trim(),
           rol: rolVal,
+          curso: cleanCurso,
           password: hashedPassword,
           es_primer_ingreso: true,
           foto_url: usuario.foto_url && String(usuario.foto_url).trim() !== '' ? String(usuario.foto_url).trim() : null
@@ -1220,7 +1224,7 @@ app.post('/usuarios/registro-masivo', verifyToken, requireRole('secretaria', 'ad
     const { data: usuariosInsertados, error: insertError } = await supabase
       .from('usuarios')
       .insert(usuariosParaInsertar)
-      .select('id, cedula, nombre, correo, rol, es_primer_ingreso, foto_url, created_at');
+      .select('id, cedula, nombre, correo, rol, curso, es_primer_ingreso, foto_url, created_at');
 
     if (insertError) {
       return safeServerError(res, "Error interno del servidor al registrar la nómina en la base de datos", insertError);
@@ -1238,7 +1242,7 @@ app.post('/usuarios/registro-masivo', verifyToken, requireRole('secretaria', 'ad
 
 // 2. Ruta para registro individual manual de usuarios
 app.post('/usuarios', verifyToken, requireRole('secretaria', 'admin'), async (req, res) => {
-  const { cedula, nombre, correo, rol, foto_url, es_primer_ingreso } = req.body;
+  const { cedula, nombre, correo, rol, curso, foto_url, es_primer_ingreso } = req.body;
 
   if (!cedula || typeof cedula !== 'string' || !cedula.trim()) {
     return res.status(400).json({
@@ -1289,6 +1293,10 @@ app.post('/usuarios', verifyToken, requireRole('secretaria', 'admin'), async (re
     const saltRounds = 10;
     const hashedPassword = await bcrypt.hash(cedula.trim(), saltRounds);
 
+    const cleanCurso = curso !== undefined && curso !== null && String(curso).trim() !== ''
+      ? String(curso).trim()
+      : (cleanRol === 'alumno' ? null : 'N/A');
+
     const { data: nuevoUsuario, error: insertError } = await supabase
       .from('usuarios')
       .insert([
@@ -1297,12 +1305,13 @@ app.post('/usuarios', verifyToken, requireRole('secretaria', 'admin'), async (re
           nombre: nombre.trim(),
           correo: correo.trim(),
           rol: cleanRol,
+          curso: cleanCurso,
           password: hashedPassword,
           es_primer_ingreso: es_primer_ingreso !== undefined ? Boolean(es_primer_ingreso) : true,
           foto_url: cleanFotoUrl
         }
       ])
-      .select('id, cedula, nombre, correo, rol, es_primer_ingreso, foto_url, created_at')
+      .select('id, cedula, nombre, correo, rol, curso, es_primer_ingreso, foto_url, created_at')
       .single();
 
     if (insertError) {
@@ -1326,7 +1335,7 @@ app.get('/usuarios', verifyToken, requireRole('secretaria', 'admin'), async (req
   try {
     let query = supabase
       .from('usuarios')
-      .select('id, cedula, nombre, correo, rol, foto_url, es_primer_ingreso, created_at')
+      .select('id, cedula, nombre, correo, rol, curso, foto_url, es_primer_ingreso, created_at')
       .order('nombre', { ascending: true });
 
     if (rol && typeof rol === 'string' && rol.trim()) {
@@ -1423,7 +1432,7 @@ app.put('/usuarios/:id/foto', verifyToken, async (req, res) => {
 // 5. Ruta para actualizar la información completa de un usuario
 app.put('/usuarios/:id', verifyToken, async (req, res) => {
   const { id } = req.params;
-  const { nombre, cedula, correo, rol, foto_url, password, es_primer_ingreso } = req.body;
+  const { nombre, cedula, correo, rol, curso, foto_url, password, es_primer_ingreso } = req.body;
 
   if (!isValidUUID(id)) {
     return res.status(400).json({
@@ -1479,6 +1488,9 @@ app.put('/usuarios/:id', verifyToken, async (req, res) => {
       if (es_primer_ingreso !== undefined) {
         updatePayload.es_primer_ingreso = Boolean(es_primer_ingreso);
       }
+      if (curso !== undefined) {
+        updatePayload.curso = curso === null || String(curso).trim() === '' ? null : String(curso).trim();
+      }
     }
 
     if (password !== undefined && String(password).trim()) {
@@ -1491,7 +1503,7 @@ app.put('/usuarios/:id', verifyToken, async (req, res) => {
       .from('usuarios')
       .update(updatePayload)
       .eq('id', id)
-      .select('id, cedula, nombre, correo, rol, foto_url, es_primer_ingreso, created_at')
+      .select('id, cedula, nombre, correo, rol, curso, foto_url, es_primer_ingreso, created_at')
       .single();
 
     if (updateError) {
@@ -1567,7 +1579,7 @@ app.post('/auth/login', authLimiter, async (req, res) => {
   try {
     const { data: usuario, error: fetchError } = await supabase
       .from('usuarios')
-      .select('id, cedula, nombre, correo, rol, foto_url, password, es_primer_ingreso')
+      .select('id, cedula, nombre, correo, rol, curso, foto_url, password, es_primer_ingreso')
       .eq('cedula', cedula.trim())
       .maybeSingle();
 
@@ -1592,6 +1604,7 @@ app.post('/auth/login', authLimiter, async (req, res) => {
           nombre: usuario.nombre,
           correo: usuario.correo,
           rol: normalizeRole(usuario.rol),
+          curso: usuario.curso || null,
           foto_url: usuario.foto_url
         }
       });
@@ -1624,6 +1637,7 @@ app.post('/auth/login', authLimiter, async (req, res) => {
       nombre: usuario.nombre,
       correo: usuario.correo,
       rol: normalizeRole(usuario.rol),
+      curso: usuario.curso || null,
       foto_url: usuario.foto_url
     };
 

@@ -1,5 +1,6 @@
 import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
 import { normalizeRole } from './authMiddleware.js';
+import { Config } from './config.js';
 
 /**
  * Determina si el usuario autenticado está exento de limitación de tasa.
@@ -39,13 +40,15 @@ export const customKeyGenerator = (req) => {
 };
 
 /**
- * Limitador para endpoints de autenticación (/auth/login, /auth/primer-ingreso):
+ * Limitador para endpoints de autenticación (/auth/login, /auth/primer-ingreso, recuperación):
  * - Ventana: 15 minutos (15 * 60 * 1000 ms)
- * - Cupo: 10 intentos por ventana
+ * - Cupo: 10 intentos fallidos en producción (50 en desarrollo)
+ * - Omite peticiones exitosas (HTTP 2xx/3xx) para no bloquear cambios de cuenta o redes NAT compartidas
  */
 export const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 10,
+  max: Config.NODE_ENV === 'production' ? 10 : 50,
+  skipSuccessfulRequests: true,
   standardHeaders: 'draft-7',
   legacyHeaders: false,
   message: {
